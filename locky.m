@@ -16,6 +16,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>   // CAMediaTimingFunction for the fades
 #import <CoreAudio/CoreAudio.h>     // muting, without asking anyone's permission
+#import <dlfcn.h>                    // dlsym the private Spaces SPI, never link it
 #include <signal.h>
 
 // A floor of black under every overlay, even when the banner has faded out.
@@ -70,6 +71,43 @@ static const NSTimeInterval kClickWindow    = 2.0;
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
+#pragma mark - full-screen coverage (private, unsupported)
+
+// A native full-screen app on a display gets its own Space, and a window with
+// NSWindowCollectionBehaviorCanJoinAllSpaces is *not* placed into another app's
+// full-screen Space. The only way to put the overlay there without the very
+// permissions locky refuses on principle (Accessibility / Screen Recording /
+// sudo) is the undocumented CoreGraphics "Spaces" SPI below.
+//
+// It is resolved at runtime with dlsym and never linked: if a future macOS drops
+// or renames one of these symbols, ResolveSpaceSPI() simply returns NO, the
+// best-effort placement switches itself off, and locky falls back to the honest
+// on-screen warning. Nothing the overlay needs to run depends on any of this.
+typedef int CGSConnectionID;
+typedef CGSConnectionID (*CGSDefaultConnectionFn)(void);
+typedef CFArrayRef (*CGSCopyManagedDisplaySpacesFn)(CGSConnectionID);
+typedef void (*CGSAddWindowsToSpacesFn)(CGSConnectionID, CFArrayRef, CFArrayRef);
+
+static CGSDefaultConnectionFn        pCGSDefaultConnection;
+static CGSCopyManagedDisplaySpacesFn pCGSCopyManagedDisplaySpaces;
+static CGSAddWindowsToSpacesFn       pCGSAddWindowsToSpaces;
+
+// Resolves the SPI once. Returns YES only if every symbol was found, so callers
+// can treat a NO as "this macOS won't let us, warn instead".
+static BOOL ResolveSpaceSPI(void) {
+    static BOOL resolved = NO, ok = NO;
+    if (resolved) return ok;
+    resolved = YES;
+    pCGSDefaultConnection =
+        (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+    pCGSCopyManagedDisplaySpaces =
+        (CGSCopyManagedDisplaySpacesFn)dlsym(RTLD_DEFAULT, "CGSCopyManagedDisplaySpaces");
+    pCGSAddWindowsToSpaces =
+        (CGSAddWindowsToSpacesFn)dlsym(RTLD_DEFAULT, "CGSAddWindowsToSpaces");
+    ok = pCGSDefaultConnection && pCGSCopyManagedDisplaySpaces && pCGSAddWindowsToSpaces;
+    return ok;
+}
+
 #pragma mark - app
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSTextFieldDelegate,
@@ -106,6 +144,9 @@ static const NSTimeInterval kClickWindow    = 2.0;
     NSMutableArray<NSTextField *> *_icons;
     NSMutableArray<NSTextField *> *_titles;
     NSMutableArray<NSTextField *> *_subs;
+    NSMutableArray<NSTextField *> *_warnings;  // "full-screen app uncovered" notice, per screen
+    int _uncoveredStreak;   // consecutive ticks a display stayed off its active Space
+    BOOL _warnShown;        // current warning visibility, so we only touch the UI on change
 
     int _threatScore;
     NSTimeInterval _lastThreat;
@@ -324,6 +365,7 @@ static NSString *KeyLabel(NSEvent *e) {
     _icons     = [NSMutableArray array];
     _titles    = [NSMutableArray array];
     _subs      = [NSMutableArray array];
+    _warnings  = [NSMutableArray array];
     _corners   = [NSMutableArray array];
 
     _clockFormat = [[NSDateFormatter alloc] init];
@@ -541,7 +583,12 @@ static NSString *KeyLabel(NSEvent *e) {
     [_icons removeAllObjects];
     [_titles removeAllObjects];
     [_subs removeAllObjects];
+    [_warnings removeAllObjects];
     [_corners removeAllObjects];
+    // The stacks (and their warning labels) are rebuilt fresh and start hidden,
+    // so forget any warning state — the next coverage check re-decides it.
+    _warnShown = NO;
+    _uncoveredStreak = 0;
 
     NSScreen *main = NSScreen.mainScreen;
     NSMutableArray<NSString *> *frames = [NSMutableArray array];
@@ -602,6 +649,85 @@ static NSString *KeyLabel(NSEvent *e) {
         if (w.level != shield) w.level = shield;
         if (!w.isKeyWindow) [w orderFrontRegardless];
     }
+    // z-level alone can't rescue a window stranded on a *different* Space — the
+    // full-screen-app case. Try the best-effort private placement, and if a
+    // display stays off its active Space for more than one tick despite that,
+    // surface the honest on-screen warning. (isOnActiveSpace doesn't refresh
+    // synchronously after placement, so we judge over consecutive ticks.)
+    NSUInteger off = [self forceCoverageBestEffort];
+    _uncoveredStreak = off ? (_uncoveredStreak < 1000 ? _uncoveredStreak + 1 : 1000) : 0;
+    [self setWarningVisible:(_uncoveredStreak >= 2)];
+}
+
+// Best-effort coverage of a display whose current Space is a full-screen app's.
+// Counts the overlay windows currently off their active Space, then — if the
+// private Spaces SPI resolved — asks the window server to add each stranded
+// window to its display's current Space. Returns the off-Space count measured
+// *before* the attempt (0 means nothing needed covering). Every step is guarded;
+// any missing SPI, nil result, or unexpected shape just returns that count and
+// lets the caller fall back to the warning.
+- (NSUInteger)forceCoverageBestEffort {
+    NSUInteger offspace = 0;
+    for (OverlayWindow *w in _windows) if (!w.isOnActiveSpace) offspace++;
+    if (offspace == 0) return 0;
+    if (!ResolveSpaceSPI()) return offspace;
+
+    CGSConnectionID cid = pCGSDefaultConnection();
+    CFArrayRef raw = pCGSCopyManagedDisplaySpaces(cid);
+    if (!raw) return offspace;
+    NSArray *displays = CFBridgingRelease(raw);
+
+    // display UUID -> its current ManagedSpaceID
+    NSMutableDictionary<NSString *, NSNumber *> *current = [NSMutableDictionary dictionary];
+    for (id d in displays) {
+        if (![d isKindOfClass:NSDictionary.class]) continue;
+        id ident = ((NSDictionary *)d)[@"Display Identifier"];
+        id space = ((NSDictionary *)d)[@"Current Space"];
+        if (![ident isKindOfClass:NSString.class] || ![space isKindOfClass:NSDictionary.class]) continue;
+        id sid = ((NSDictionary *)space)[@"ManagedSpaceID"];
+        if ([sid isKindOfClass:NSNumber.class]) current[(NSString *)ident] = (NSNumber *)sid;
+    }
+    if (current.count == 0) return offspace;
+
+    for (OverlayWindow *w in _windows) {
+        if (w.isOnActiveSpace) continue;
+        NSString *uuid = [self displayUUIDForScreen:w.screen];
+        NSNumber *sid = uuid ? current[uuid] : nil;
+        if (!sid) continue;
+        pCGSAddWindowsToSpaces(cid,
+            (__bridge CFArrayRef)@[@((NSUInteger)w.windowNumber)],
+            (__bridge CFArrayRef)@[sid]);
+    }
+    return offspace;
+}
+
+// The window-server's display identifier is the display's UUID string; this maps
+// an NSScreen to it so we add each stranded window to the right display's Space.
+- (NSString *)displayUUIDForScreen:(NSScreen *)screen {
+    if (!screen) return nil;
+    id num = screen.deviceDescription[@"NSScreenNumber"];
+    if (![num isKindOfClass:NSNumber.class]) return nil;
+    CGDirectDisplayID did = (CGDirectDisplayID)[(NSNumber *)num unsignedIntValue];
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(did);
+    if (!uuid) return nil;
+    CFStringRef s = CFUUIDCreateString(NULL, uuid);
+    CFRelease(uuid);
+    return s ? (NSString *)CFBridgingRelease(s) : nil;
+}
+
+// Honest fallback: tell the owner, on every screen we *did* cover, that a
+// full-screen app elsewhere isn't covered and how to fix it.
+- (void)setWarningVisible:(BOOL)visible {
+    if (visible == _warnShown) return;
+    _warnShown = visible;
+    NSString *msg = @"⚠️  A full-screen app on another display can’t be fully covered.\n"
+                     "Exit full-screen there for complete protection — locky secures the rest (best-effort).";
+    for (NSTextField *w in _warnings) {
+        w.stringValue = visible ? msg : @"";
+        w.hidden = !visible;
+    }
+    if (visible)
+        [self note:@"COVERAGE a full-screen app on a secondary display is uncovered; best-effort placement failed"];
 }
 
 - (OverlayWindow *)windowForScreen:(NSScreen *)screen primary:(BOOL)primary {
@@ -722,6 +848,21 @@ static NSString *KeyLabel(NSEvent *e) {
     row.spacing = 8;
     [stack setCustomSpacing:22 afterView:clock];
     [stack addArrangedSubview:row];
+
+    // Shown only when a full-screen app on another display can't be covered even
+    // after the best-effort placement. An NSStackView drops hidden arranged
+    // subviews from layout, so while idle (and in the common case) it takes no
+    // space and leaves nothing behind.
+    NSTextField *warn = [self label:@"" font:[NSFont systemFontOfSize:15] alpha:0.95];
+    warn.textColor = [NSColor colorWithCalibratedRed:1.0 green:0.78 blue:0.3 alpha:0.95];
+    warn.lineBreakMode = NSLineBreakByWordWrapping;
+    warn.maximumNumberOfLines = 3;
+    warn.preferredMaxLayoutWidth = screen.frame.size.width * 0.7;
+    [warn.widthAnchor constraintLessThanOrEqualToConstant:screen.frame.size.width * 0.7].active = YES;
+    warn.hidden = YES;
+    [stack setCustomSpacing:26 afterView:row];
+    [stack addArrangedSubview:warn];
+    [_warnings addObject:warn];
 
     // No "press X to dismiss" hint on purpose — advertising the way out is the
     // whole thing this is meant to prevent. ⌘K is the quiet escape hatch.

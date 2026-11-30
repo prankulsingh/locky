@@ -477,6 +477,7 @@ eaten above locky. Read it as:
 | `THREAT modifier (2/3)` | a probe was scored; 3 in 10s triggers lockdown |
 | `LOCKDOWN start 120s (#1)` | the screen went black; `#2` and later last 300s |
 | `AUDIO muted` / `AUDIO restored` | the speakers, on the way in and out |
+| `COVERAGE a full-screen app …` | a secondary display couldn't be covered (see Design notes) |
 | modifiers, no key, then **nothing at all** | `SIGKILL` — force quit |
 
 That last row is not a gap in the log: `SIGKILL` cannot be caught by any
@@ -617,8 +618,24 @@ system settings. `~/pass.txt` is yours to delete.
 The non-obvious decisions, and the traps behind them:
 
 - **Windows sit at `CGShieldingWindowLevel()`** and join all Spaces, so they
-  float above fullscreen apps too. Background work is untouched — the overlay is
-  just a window.
+  float above your *own* full-screen windows. Background work is untouched — the
+  overlay is just a window. (One case this doesn't reach on its own: another
+  app's native full-screen window on a *secondary* display — see below.)
+
+- **Full-screen app on a second display — best-effort coverage + an honest
+  warning.** A native full-screen app gets its own macOS Space, and a
+  `CanJoinAllSpaces` window is *not* placed into another app's full-screen Space.
+  The system login shield can paint over it because the window server does that
+  itself; an app with no Accessibility / Screen Recording / `sudo` can't — those
+  are exactly the permissions locky refuses. So locky does two things. First,
+  best-effort: when it detects an overlay stranded off its display's active Space
+  (`onActiveSpace=0`), it asks the window server to add that window to the
+  display's current Space via the undocumented Spaces SPI. That SPI is resolved
+  at runtime with `dlsym` and never linked, so if a future macOS drops it the
+  feature just switches off — the overlay still runs. Second, if the display
+  stays uncovered anyway, the covered screens show an amber notice telling you a
+  full-screen app elsewhere isn't covered and to exit full-screen there. **The
+  reliable fix is to exit full-screen on the external display before locking.**
 
 - **The app runs as `NSApplicationActivationPolicyRegular`, not `.accessory`.**
   This matters more than it looks: under `.accessory`, `setPresentationOptions:`
