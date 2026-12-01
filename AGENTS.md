@@ -9,19 +9,23 @@ agent-specific version plus the traps that matter when *you* are driving.
 
 ## ⚠️ The one rule: never launch the overlay yourself
 
-`locky` (and `Locky.app`) puts an opaque-ish shield over **every screen**, grabs
-the keyboard, hides the Dock and menu bar, and blocks ⌘Tab / ⌘Q / Force Quit.
-**The only ways out are typing the password or `pkill locky` from another
-machine over SSH.**
+`locky` (and the `Locky - Lock Now.app` launcher) puts an opaque-ish shield over
+**every screen**, grabs the keyboard, hides the Dock and menu bar, and blocks
+⌘Tab / ⌘Q / Force Quit. **The only ways out are typing the password or `pkill
+locky` from another machine over SSH.**
 
 If you run it to "test" it, you will lock your user out of their own session.
-**Do not run `./locky`, `Locky.app`, or `./locky --debug` as a verification
-step.** When it's time to see it work, tell the user to launch it themselves and
-dismiss it with their password.
+**Do not run `./locky`, `Locky - Lock Now.app`, or `./locky --debug` as a
+verification step.** When it's time to see it work, tell the user to launch it
+themselves and dismiss it with their password. (`Locky - Settings.app` /
+`./locky --configure` only opens a window — see below — so it's the safe one.)
 
 Safe things you *may* run: `./locky --help` (prints usage and exits — it never
 shows the overlay), `./install.sh`, the build, and the LaunchServices checks
-below.
+below. `./locky --configure` is also safe — it opens an ordinary, closeable
+settings window and grabs **no** keyboard and applies **no** kiosk until the
+user clicks "Lock now" — but there's rarely a reason for you to open it; leave
+that to the user, who is the one who'd press "Lock now".
 
 ---
 
@@ -65,9 +69,16 @@ xcode-select -p >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 && echo OK
 ./install.sh
 ```
 
-It builds the binary, creates `~/Applications/Locky.app`, and registers it with
-LaunchServices so Spotlight/Shortcuts/Finder can launch it. Safe to re-run.
-`./install.sh --banner` also installs a permanent-banner variant.
+It builds the binary and creates **two** launchers in `~/Applications`,
+registering both with LaunchServices so Spotlight/Shortcuts/Finder can launch
+them:
+- **Locky - Settings.app** — opens the settings window first (`--configure`). This
+  is what a human picks from Spotlight/Finder.
+- **Locky - Lock Now.app** — locks immediately with the saved settings. This is
+  what a keyboard shortcut should open.
+
+Safe to re-run. `./install.sh --banner` also installs a permanent-banner
+variant (`Locky Banner.app`, instant).
 
 ### Step 2 — Set a password  *(you do this, with the user's chosen password)*
 
@@ -87,13 +98,16 @@ without third-party tools or Accessibility permission (which locky avoids). Hand
 the user these exact steps:
 
 1. Open **Shortcuts.app** (ships with macOS) → **+** for a new shortcut.
-2. Add the **Open App** action, pick **Locky**.
+2. Add the **Open App** action, pick **Locky - Lock Now** — *not* "Locky
+   Settings". A hotkey should lock instantly; "Locky - Settings" opens the
+   settings window instead.
 3. Name the shortcut **Locky**.
 4. In the **ⓘ** sidebar → **Add Keyboard Shortcut**, press a combo like
    **⌃⌥⌘L** (something nobody hits by accident).
 
-Spotlight (`⌘Space`, type "locky") already works after Step 1 with no setup —
-offer that as the zero-effort option if they don't want a hotkey.
+Spotlight (`⌘Space`, type "locky") already works after Step 1 with no setup:
+"Locky - Settings" opens the settings window, "Locky - Lock Now" locks instantly.
+Offer that as the zero-effort option if they don't want a hotkey.
 
 ---
 
@@ -101,8 +115,10 @@ offer that as the zero-effort option if they don't want a hotkey.
 
 | After `./install.sh` | Works OOB? |
 |---|---|
-| `./locky` from the checkout | yes |
-| Spotlight: type "locky", return | yes |
+| `./locky` from the checkout (instant) | yes |
+| `./locky --configure` (settings window) | yes |
+| Spotlight "Locky - Settings" → settings window | yes |
+| Spotlight "Locky - Lock Now" → instant lock | yes |
 | Finder double-click (no Gatekeeper nag — built locally, not quarantined) | yes |
 | A global keyboard shortcut | **no — Step 3, user does it in Shortcuts.app** |
 
@@ -122,9 +138,10 @@ offer that as the zero-effort option if they don't want a hotkey.
 ## Safe verification (no overlay shown)
 
 ```sh
-# Did the bundle register? Either of these confirms it:
-mdfind "kMDItemFSName == 'Locky.app'"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -i Locky.app
+# Did the bundles register? Either of these confirms it (expect "Locky
+# Settings.app" AND "Locky - Lock Now.app"):
+mdfind "kMDItemFSName == 'Locky - Settings.app' || kMDItemFSName == 'Locky - Lock Now.app'"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -i Locky
 
 # Does it build and parse args?
 ./locky --help
@@ -141,7 +158,7 @@ their password — don't do it for them.
 |---|---|
 | `locky.m` | the whole app — one Objective-C file |
 | `locky` | bash wrapper: build-on-demand + caffeinate lifecycle, then `exec`s the binary |
-| `install.sh` | one-command setup: build + create/register `Locky.app` |
+| `install.sh` | one-command setup: build + create/register the `.app` launchers |
 | `caffeinate.sh` | keep-awake helper, sourced by the wrapper |
 | `Locky.icns` | app icon copied into the bundle |
 | `README.md` | full human documentation |
@@ -157,7 +174,7 @@ clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore \
 
 ## Gotchas
 
-- **Moving the checkout breaks the app bundle and wrapper**, which record this
+- **Moving the checkout breaks the app bundles and wrapper**, which record this
   folder's path. Re-run `./install.sh` after moving it.
 - **The wrapper `exec`s the binary** (shares its PID) so macOS grants it
   frontmost-activation rights. Don't wrap `locky` in another shell that waits on
@@ -166,4 +183,9 @@ clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore \
   `.build/launch.log` in the repo, then re-run `./install.sh`.
 - **No secrets in this repo.** The only "password" present is the documented
   `8888` fallback; `~/pass.txt` lives in the user's home dir and is never
-  tracked. Keep it that way.
+  tracked. Keep it that way. The settings window can also write `~/pass.txt`
+  (its "New password" field), but the password is never put in the settings file.
+
+- **GUI settings live outside the repo.** The `--configure` window saves to
+  `~/.config/locky/settings.plist`; both instant launchers read it, falling back
+  to the code defaults in `locky.m` if it's absent. It is not tracked.

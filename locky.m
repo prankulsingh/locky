@@ -17,6 +17,7 @@
 #import <QuartzCore/QuartzCore.h>   // CAMediaTimingFunction for the fades
 #import <CoreAudio/CoreAudio.h>     // muting, without asking anyone's permission
 #import <dlfcn.h>                    // dlsym the private Spaces SPI, never link it
+#import <sys/stat.h>                 // chmod the password file written from the GUI
 #include <signal.h>
 
 // A floor of black under every overlay, even when the banner has faded out.
@@ -111,7 +112,8 @@ static BOOL ResolveSpaceSPI(void) {
 #pragma mark - app
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSTextFieldDelegate,
-                                   NSGestureRecognizerDelegate>
+                                   NSGestureRecognizerDelegate, NSWindowDelegate>
+@property (nonatomic) BOOL configure;        // show the settings window before locking
 @property (nonatomic) CGFloat alpha;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *subtitle;
@@ -125,6 +127,11 @@ static BOOL ResolveSpaceSPI(void) {
 @property (nonatomic) BOOL muting;           // silence the speakers (on by default)
 @property (nonatomic) NSTimeInterval idleDelay;
 @end
+
+// Defined below main(); forward-declared here because -lockNow: calls them.
+static void LoadSettings(AppDelegate *d);
+static void SaveSettings(AppDelegate *d);
+static void WritePassword(NSString *pw);
 
 @implementation AppDelegate {
     NSMutableArray<OverlayWindow *> *_windows;
@@ -167,6 +174,16 @@ static BOOL ResolveSpaceSPI(void) {
     FILE *_log;
     NSDateFormatter *_logFormat;
     NSMutableArray *_signalSources;
+
+    // The pre-lock settings window (--configure). Nil once locking begins.
+    // _locking flips YES in -startLock; until then the app is just a window and
+    // must not grab focus back when the user clicks away from it.
+    BOOL _locking;
+    NSWindow *_configWindow;
+    NSTextField *_cfgTitle, *_cfgSub, *_cfgIdle, *_cfgEsc;
+    NSSecureTextField *_cfgPass;
+    NSSlider *_cfgAlpha;
+    NSButton *_cfgBanner, *_cfgStrict, *_cfgMute, *_cfgFocus, *_cfgLog;
 }
 
 #pragma mark - volume
@@ -345,6 +362,17 @@ static NSString *KeyLabel(NSEvent *e) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    // --configure shows the settings window first and locks only on "Lock now".
+    // Everything that grabs the keyboard or enters kiosk lives in -startLock, so
+    // the settings window stays an ordinary, dismissable window until then.
+    if (self.configure) { [self showConfigWindow]; return; }
+    [self startLock];
+}
+
+// Builds the overlay and arms every guard. Called straight away for an instant
+// launch, or from the settings window's "Lock now" button.
+- (void)startLock {
+    _locking = YES;
     [self openLog];
     [self watchSignals];
     [self note:@"---- up  pid %d  strict=%d  banner=%d  hatch=%@  mute=%d ----",
@@ -510,6 +538,152 @@ static NSString *KeyLabel(NSEvent *e) {
 
     [NSApp activateIgnoringOtherApps:YES];
     [self applyKioskOptions];
+}
+
+#pragma mark configure window
+
+// A caption + control row for the settings form. Captions are a fixed width so
+// the controls line up in a column.
+- (NSView *)cfgRow:(NSString *)caption control:(NSView *)control {
+    NSTextField *cap = [NSTextField labelWithString:caption];
+    cap.alignment = NSTextAlignmentRight;
+    cap.textColor = NSColor.secondaryLabelColor;
+    cap.translatesAutoresizingMaskIntoConstraints = NO;
+    [cap.widthAnchor constraintEqualToConstant:120].active = YES;
+    NSStackView *row = [NSStackView stackViewWithViews:@[cap, control]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 10;
+    return row;
+}
+
+// The --configure window: every CLI option as a control, prefilled from the
+// current values (code defaults, overlaid by whatever is saved in ~/.config/
+// locky). Shown with no kiosk and no focus-grab, so it behaves like any window.
+- (void)showConfigWindow {
+    _cfgTitle = [NSTextField textFieldWithString:self.title ?: @""];
+    _cfgSub   = [NSTextField textFieldWithString:self.subtitle ?: @""];
+    _cfgIdle  = [NSTextField textFieldWithString:[NSString stringWithFormat:@"%g", self.idleDelay]];
+    _cfgIdle.alignment = NSTextAlignmentRight;
+    _cfgEsc   = [NSTextField textFieldWithString:self.escapeKey ?: @""];
+    _cfgEsc.alignment = NSTextAlignmentCenter;
+    _cfgPass  = [[NSSecureTextField alloc] init];
+    _cfgPass.placeholderString = @"leave blank to keep current";
+    _cfgAlpha = [NSSlider sliderWithValue:self.alpha minValue:0.05 maxValue:0.95 target:nil action:nil];
+
+    for (NSView *c in @[_cfgTitle, _cfgSub, _cfgPass, _cfgAlpha]) {
+        c.translatesAutoresizingMaskIntoConstraints = NO;
+        [c.widthAnchor constraintEqualToConstant:300].active = YES;
+    }
+    for (NSView *c in @[_cfgIdle, _cfgEsc]) {
+        c.translatesAutoresizingMaskIntoConstraints = NO;
+        [c.widthAnchor constraintEqualToConstant:70].active = YES;
+    }
+
+    _cfgBanner = [NSButton checkboxWithTitle:@"Keep the banner up (never fade to idle)" target:nil action:nil];
+    _cfgStrict = [NSButton checkboxWithTitle:@"Strict kiosk (block ⌘Tab, ⌘Q, Force Quit…)" target:nil action:nil];
+    _cfgMute   = [NSButton checkboxWithTitle:@"Mute the speakers while locked" target:nil action:nil];
+    _cfgFocus  = [NSButton checkboxWithTitle:@"Grab focus back if another app takes it" target:nil action:nil];
+    _cfgLog    = [NSButton checkboxWithTitle:@"Keep a forensics log" target:nil action:nil];
+    _cfgBanner.state = self.banner    ? NSControlStateValueOn : NSControlStateValueOff;
+    _cfgStrict.state = self.strict    ? NSControlStateValueOn : NSControlStateValueOff;
+    _cfgMute.state   = self.muting    ? NSControlStateValueOn : NSControlStateValueOff;
+    _cfgFocus.state  = self.grabFocus ? NSControlStateValueOn : NSControlStateValueOff;
+    _cfgLog.state    = self.logging   ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSTextField *header = [NSTextField labelWithString:@"Review settings, then Lock now."];
+    header.font = [NSFont systemFontOfSize:13];
+    header.textColor = NSColor.secondaryLabelColor;
+
+    NSStackView *form = [NSStackView stackViewWithViews:@[
+        [self cfgRow:@"Title"          control:_cfgTitle],
+        [self cfgRow:@"Subtitle"       control:_cfgSub],
+        [self cfgRow:@"Opacity"        control:_cfgAlpha],
+        [self cfgRow:@"Idle delay (s)" control:_cfgIdle],
+        [self cfgRow:@"⌘-hatch key"    control:_cfgEsc],
+        [self cfgRow:@"New password"   control:_cfgPass],
+        [self cfgRow:@"" control:_cfgBanner],
+        [self cfgRow:@"" control:_cfgStrict],
+        [self cfgRow:@"" control:_cfgMute],
+        [self cfgRow:@"" control:_cfgFocus],
+        [self cfgRow:@"" control:_cfgLog],
+    ]];
+    form.orientation = NSUserInterfaceLayoutOrientationVertical;
+    form.alignment = NSLayoutAttributeLeading;
+    form.spacing = 10;
+
+    NSButton *lock = [NSButton buttonWithTitle:@"Lock now" target:self action:@selector(lockNow:)];
+    lock.keyEquivalent = @"\r";               // return = default button
+    NSButton *quit = [NSButton buttonWithTitle:@"Quit" target:self action:@selector(cancelConfig:)];
+    quit.keyEquivalent = @"\033";             // esc
+    NSStackView *buttons = [NSStackView stackViewWithViews:@[quit, lock]];
+    buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    buttons.spacing = 12;
+
+    NSStackView *outer = [NSStackView stackViewWithViews:@[header, form, buttons]];
+    outer.orientation = NSUserInterfaceLayoutOrientationVertical;
+    outer.alignment = NSLayoutAttributeLeading;
+    outer.spacing = 18;
+    outer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSWindow *win = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 480, 560)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    win.title = @"Locky - Settings";
+    win.releasedWhenClosed = NO;
+    win.delegate = self;
+    [win.contentView addSubview:outer];
+    [NSLayoutConstraint activateConstraints:@[
+        [outer.leadingAnchor  constraintEqualToAnchor:win.contentView.leadingAnchor constant:20],
+        [outer.trailingAnchor constraintEqualToAnchor:win.contentView.trailingAnchor constant:-20],
+        [outer.topAnchor      constraintEqualToAnchor:win.contentView.topAnchor constant:20],
+    ]];
+    [win center];
+    _configWindow = win;
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    [win makeFirstResponder:_cfgTitle];
+}
+
+// "Lock now": read every control back into the live settings, persist them for
+// next time, then hand off to the overlay. The password, if given, goes to
+// ~/pass.txt rather than the settings file.
+- (void)lockNow:(id)sender {
+    if (_cfgTitle.stringValue.length) self.title = _cfgTitle.stringValue;
+    self.subtitle  = _cfgSub.stringValue;
+    self.alpha     = _cfgAlpha.doubleValue;
+    double idle    = _cfgIdle.doubleValue;
+    self.idleDelay = MIN(MAX(idle > 0 ? idle : self.idleDelay, 1.0), 3600.0);
+    NSString *esc  = _cfgEsc.stringValue.lowercaseString;
+    self.escapeKey = esc.length == 1 ? esc : nil;
+    self.banner    = _cfgBanner.state == NSControlStateValueOn;
+    self.strict    = _cfgStrict.state == NSControlStateValueOn;
+    self.muting    = _cfgMute.state   == NSControlStateValueOn;
+    self.grabFocus = _cfgFocus.state  == NSControlStateValueOn;
+    self.logging   = _cfgLog.state    == NSControlStateValueOn;
+    if (_cfgPass.stringValue.length) {
+        WritePassword(_cfgPass.stringValue);
+        self.password = _cfgPass.stringValue;
+    }
+    SaveSettings(self);
+
+    _configWindow.delegate = nil;   // orderOut below must not read as a user close
+    [_configWindow orderOut:nil];
+    _configWindow = nil;
+    [self startLock];
+}
+
+- (void)cancelConfig:(id)sender {
+    [NSApp terminate:nil];
+}
+
+// Closing the settings window with the red button (rather than Lock now / Quit)
+// means "never mind" — nothing is locked and nothing is saved.
+- (void)windowWillClose:(NSNotification *)n {
+    if (n.object == _configWindow && !_quitting) [NSApp terminate:nil];
 }
 
 // Kiosk presentation options: the permission-free way to shut down ⌘Tab,
@@ -1179,7 +1353,7 @@ static NSString *KeyLabel(NSEvent *e) {
 }
 
 - (void)applicationDidResignActive:(NSNotification *)note {
-    if (!self.grabFocus || _quitting) return;
+    if (!_locking || !self.grabFocus || _quitting) return;  // settings window is free to lose focus
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (self->_quitting || !self.grabFocus) return;
@@ -1258,6 +1432,59 @@ static NSString *LoadPassword(void) {
     return trimmed.length ? trimmed : nil;
 }
 
+// Settings the --configure window reads and writes. Lives in ~/.config/locky,
+// not NSUserDefaults, on purpose: the GUI bundle and the instant-lock bundle
+// have different bundle identifiers and so wouldn't share a defaults domain —
+// a plain file is read the same whichever one launched us. The password is
+// never kept here; it stays in ~/pass.txt.
+static NSURL *SettingsURL(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@".config/locky"];
+    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"settings.plist"]];
+}
+
+static void LoadSettings(AppDelegate *d) {
+    NSDictionary *s = [NSDictionary dictionaryWithContentsOfURL:SettingsURL() error:NULL];
+    if (![s isKindOfClass:NSDictionary.class]) return;
+    id v;
+    if ((v = s[@"alpha"]))     d.alpha     = MIN(MAX([v doubleValue], 0.05), 0.95);
+    if ((v = s[@"title"]))     d.title     = [v description];
+    if ((v = s[@"subtitle"]))  d.subtitle  = [v description];
+    if ((v = s[@"idleDelay"])) d.idleDelay = MIN(MAX([v doubleValue], 1.0), 3600.0);
+    if ((v = s[@"banner"]))    d.banner    = [v boolValue];
+    if ((v = s[@"strict"]))    d.strict    = [v boolValue];
+    if ((v = s[@"muting"]))    d.muting    = [v boolValue];
+    if ((v = s[@"grabFocus"])) d.grabFocus = [v boolValue];
+    if ((v = s[@"logging"]))   d.logging   = [v boolValue];
+    if ((v = s[@"escapeKey"])) d.escapeKey = [[v description] length] ? [v description] : nil;
+}
+
+static void SaveSettings(AppDelegate *d) {
+    NSDictionary *s = @{
+        @"alpha":     @(d.alpha),
+        @"title":     d.title ?: @"",
+        @"subtitle":  d.subtitle ?: @"",
+        @"idleDelay": @(d.idleDelay),
+        @"banner":    @(d.banner),
+        @"strict":    @(d.strict),
+        @"muting":    @(d.muting),
+        @"grabFocus": @(d.grabFocus),
+        @"logging":   @(d.logging),
+        @"escapeKey": d.escapeKey ?: @"",
+    };
+    NSURL *url = SettingsURL();
+    [[NSFileManager defaultManager] createDirectoryAtURL:url.URLByDeletingLastPathComponent
+                             withIntermediateDirectories:YES attributes:nil error:NULL];
+    [s writeToURL:url error:NULL];
+}
+
+// Writes ~/pass.txt from the GUI, 0600 like the docs tell users to. Best-effort:
+// a failure just leaves the previous password in place.
+static void WritePassword(NSString *pw) {
+    NSString *path = [@"~/pass.txt" stringByExpandingTildeInPath];
+    if ([pw writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL])
+        chmod(path.fileSystemRepresentation, 0600);
+}
+
 static void PrintUsage(void) {
     printf(
         "locky — semi-transparent \"don't touch my laptop\" overlay\n"
@@ -1268,6 +1495,8 @@ static void PrintUsage(void) {
         "  -m, --message <text>      main line (default \"Locked\")\n"
         "  -s, --subtitle <text>     second line\n"
         "  -p, --password <text>     override the password from ~/pass.txt\n"
+        "      --configure           open a settings window first; lock only on\n"
+        "                            \"Lock now\", and save the choices for next time\n"
         "      --banner              keep the banner up permanently, never idle\n"
         "      --idle-delay <sec>    seconds of no input before the banner fades\n"
         "                            out to a corner lock (default 5)\n"
@@ -1316,6 +1545,11 @@ int main(int argc, const char *argv[]) {
         delegate.strict = YES;
         delegate.muting = YES;
 
+        // Saved GUI settings sit between the code defaults and the CLI: whatever
+        // the --configure window last wrote becomes the baseline, and any flag
+        // still wins over it. The password is never in here (it's ~/pass.txt).
+        LoadSettings(delegate);
+
         for (int i = 1; i < argc; i++) {
             NSString *arg = @(argv[i]);
             NSString *next = (i + 1 < argc) ? @(argv[i + 1]) : nil;
@@ -1332,6 +1566,9 @@ int main(int argc, const char *argv[]) {
                 delegate.subtitle = next; i++;
             } else if (([arg isEqualToString:@"-p"] || [arg isEqualToString:@"--password"]) && next) {
                 delegate.password = next; i++;
+            } else if ([arg isEqualToString:@"--configure"] ||
+                       [arg isEqualToString:@"--config"]) {
+                delegate.configure = YES;
             } else if ([arg isEqualToString:@"--banner"]) {
                 delegate.banner = YES;
             } else if ([arg isEqualToString:@"--idle-delay"] && next) {

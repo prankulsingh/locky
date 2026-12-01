@@ -4,19 +4,24 @@
 # What it does:
 #   1. Checks the one prerequisite (the Xcode Command Line Tools, for clang).
 #   2. Builds the binary (also proving the source compiles).
-#   3. Creates a Locky.app launcher in ~/Applications and registers it so
-#      Spotlight, Shortcuts.app and Finder can all start locky.
+#   3. Creates TWO launchers in ~/Applications and registers them so Spotlight,
+#      Shortcuts.app and Finder can start locky:
+#        • Locky - Settings.app  — opens a settings window first (--configure), so
+#                                a human picking it from Spotlight/Finder can
+#                                tweak options and then hit "Lock now".
+#        • Locky - Lock Now.app  — locks immediately with the saved settings. This
+#                                is the one a keyboard-shortcut should open.
 #   4. Tells you how to set a password and add a global hotkey.
 #
 # It installs NO launch agents, writes nothing to /Library, and changes no
 # system settings. Everything it makes lives in this checkout and in
 # ~/Applications. Uninstall is covered in the README.
 #
-# Safe to re-run: it rebuilds the bundle from scratch each time. The bundle
-# records the path of THIS checkout, so re-run install.sh if you ever move it.
+# Safe to re-run: it rebuilds the bundles from scratch each time. They record
+# the path of THIS checkout, so re-run install.sh if you ever move it.
 #
 # Usage:
-#   ./install.sh            # install the fading Locky.app
+#   ./install.sh            # install Locky - Settings.app + Locky - Lock Now.app
 #   ./install.sh --banner   # ALSO install "Locky Banner.app" (permanent banner)
 #   ./install.sh --help
 
@@ -109,7 +114,11 @@ LAUNCHER
   echo "✓ installed $APP"
 }
 
-make_bundle "Locky" "$HOME/Applications/Locky.app" "io.github.prankulsingh.locky" ""
+# Locky - Settings opens the GUI; Locky - Lock Now locks straight away. Both read
+# the same saved settings (~/.config/locky), so the GUI's choices carry over to
+# the instant launcher.
+make_bundle "Locky - Settings" "$HOME/Applications/Locky - Settings.app" "io.github.prankulsingh.locky.settings" "--configure"
+make_bundle "Locky - Lock Now" "$HOME/Applications/Locky - Lock Now.app" "io.github.prankulsingh.locky.locknow" ""
 
 if [[ "$BANNER" == "1" ]]; then
   make_bundle "Locky Banner" "$HOME/Applications/Locky Banner.app" \
@@ -134,13 +143,18 @@ fi
 cat <<MSG
 Done. Try it:
 
-  • Type "locky" into Spotlight (⌘Space) and press return.
-  • Or run it from this folder:  ./locky
+  • "Locky - Settings" in Spotlight (⌘Space) / Finder → opens the settings window.
+    Adjust what you like, then "Lock now". Your choices are saved for next time.
+  • "Locky - Lock Now" (Spotlight or Finder) locks immediately, no window.
+  • Or run it from this folder:  ./locky          (instant)
+                                 ./locky --configure  (settings window)
 
-Add a global hotkey (optional, uses Shortcuts.app that ships with macOS):
+Add a global hotkey for the INSTANT lock (optional, uses Shortcuts.app that
+ships with macOS):
 
   1. Open Shortcuts → + (new shortcut).
-  2. Add the "Open App" action and pick "Locky".
+  2. Add the "Open App" action and pick "Locky - Lock Now"  (NOT "Locky - Settings"
+     — that one opens the settings window instead of locking).
   3. Name the shortcut "Locky".
   4. In the ⓘ sidebar choose "Add Keyboard Shortcut" and press your combo
      (⌃⌥⌘L works well — pick something nobody hits by accident).

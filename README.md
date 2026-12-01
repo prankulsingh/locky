@@ -24,6 +24,7 @@ run. Any key, click or mouse move brings it straight back.
 - [Set a password](#set-a-password)
 - [Dismiss](#dismiss)
 - [Options](#options)
+- [The settings window](#the-settings-window)
 - [Spotlight and a keyboard shortcut](#spotlight-and-a-keyboard-shortcut)
 - [Idle mode](#idle-mode)
 - [Keyboard hardening](#keyboard-hardening)
@@ -71,25 +72,29 @@ cd locky
 echo 'your-password' > ~/pass.txt && chmod 600 ~/pass.txt
 ```
 
-That's it. Now type **locky** into Spotlight (⌘Space) and press return, or run
-`./locky` from the checkout.
+That's it. Now type **locky** into Spotlight (⌘Space) and pick **Locky
+Settings** — that opens a **settings window** where you can tweak the options
+and hit *Lock now*. Prefer to lock instantly with no window? Pick **Locky Lock
+Now** (see below), or run `./locky` from the checkout.
 
 `install.sh` is safe to re-run and does the whole setup:
 
 - checks the one prerequisite (the Command Line Tools) and tells you exactly
   what to run if they're missing,
 - compiles `locky.m` into `.build/locky` (about a second),
-- creates `Locky.app` in `~/Applications` and registers it so Spotlight,
-  Shortcuts.app and Finder can all launch it,
+- creates two launchers in `~/Applications` and registers them so Spotlight,
+  Shortcuts.app and Finder can launch them — **Locky - Settings.app** (opens the
+  settings window) and **Locky - Lock Now.app** (locks immediately with your saved
+  settings),
 - prints how to set a password and add a global hotkey.
 
 It installs no launch agents, writes nothing to `/Library`, needs no `sudo`,
 and changes no system settings. `./install.sh --banner` *also* installs a
 permanent-banner variant; `./install.sh --help` explains the rest.
 
-> **Keep the checkout where it is.** Both the `locky` wrapper and the app bundle
-> record the path of this folder. If you move it, re-run `./install.sh` so they
-> point at the new location.
+> **Keep the checkout where it is.** Both the `locky` wrapper and the app
+> bundles record the path of this folder. If you move it, re-run `./install.sh`
+> so they point at the new location.
 
 ### Without the app bundle
 
@@ -157,6 +162,8 @@ so the log names your hatch once you've used it.
 -m, --message <text>      main line (default "Locked")
 -s, --subtitle <text>     second line
 -p, --password <text>     override ~/pass.txt
+    --configure           open a settings window first; lock only on "Lock
+                          now", and save the choices for next time
     --banner              keep the banner up permanently, never fade to idle
     --idle-delay <sec>    idle seconds before the banner fades (default 5)
     --no-focus-grab       don't pull focus back when you switch apps
@@ -178,26 +185,45 @@ locky --banner                          # permanent banner, never fades
 locky -a 0.3                            # barely-there tint, see everything
 locky -s "back in 10 — build running"   # custom second line
 locky --escape-key k                    # add a ⌘K no-password quit
+locky --configure                       # pick options in a window, then lock
 locky --no-strict --debug               # troubleshooting
 ```
+
+## The settings window
+
+`locky --configure` (and the **Locky - Settings** launcher that Spotlight/Finder
+open) shows a plain window with every option above as a control — opacity slider,
+title/subtitle fields, the idle delay, the kiosk and mute toggles, the
+⌘-hatch key, and a field to set a new password. Nothing is locked and no
+keyboard is grabbed until you press **Lock now**; until then it's an ordinary
+window you can close to back out. It needs no permissions.
+
+**Lock now** saves your choices to `~/.config/locky/settings.plist` and drops
+the overlay. The instant launchers (**Locky - Lock Now.app** and a bare `./locky`)
+read that same file, so whatever you set in the window is what they use next
+time — falling back to the built-in defaults if you've never opened it. A new
+password goes to `~/pass.txt`, not the settings file. Command-line flags still
+override everything, so `./locky --no-strict` works regardless of what's saved.
 
 ## Spotlight and a keyboard shortcut
 
 A shell script cannot be indexed by Spotlight or targeted by Shortcuts.app, so
-locky ships with a thin `.app` bundle whose only job is to be something
-LaunchServices will index. It sets a sane `PATH`, then hands straight off to the
-same `./locky` wrapper.
+locky ships behind thin `.app` bundles whose only job is to be something
+LaunchServices will index. Each sets a sane `PATH`, then hands straight off to
+the same `./locky` wrapper. `install.sh` makes two: **Locky - Settings.app**
+(adds `--configure`, so it opens the settings window) and **Locky - Lock Now.app**
+(no extra flag, so it locks immediately).
 
-### 1. Create the bundle
+### 1. Create the bundles
 
-If you ran [`./install.sh`](#install) during setup, **the bundle already
-exists** — skip to the hotkey below. If you installed only the CLI, run it now:
+If you ran [`./install.sh`](#install) during setup, **the bundles already
+exist** — skip to the hotkey below. If you installed only the CLI, run it now:
 
 ```sh
 ./install.sh
 ```
 
-Then type "locky" into Spotlight and press return. The bundle records the repo
+Then type "locky" into Spotlight and press return. The bundles record the repo
 path, so **re-run `./install.sh` if you move the checkout.**
 
 <details>
@@ -211,8 +237,8 @@ the installer does), run this from inside your checkout:
 
 ```sh
 REPO="$PWD"
-APP="$HOME/Applications/Locky.app"
-BUNDLE_ID="io.github.prankulsingh.locky"
+APP="$HOME/Applications/Locky - Lock Now.app"
+BUNDLE_ID="io.github.prankulsingh.locky.locknow"
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
@@ -221,8 +247,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key>              <string>Locky</string>
-	<key>CFBundleDisplayName</key>       <string>Locky</string>
+	<key>CFBundleName</key>              <string>Locky - Lock Now</string>
+	<key>CFBundleDisplayName</key>       <string>Locky - Lock Now</string>
 	<key>CFBundleExecutable</key>        <string>Locky</string>
 	<key>CFBundleIconFile</key>          <string>Locky</string>
 	<key>CFBundleIdentifier</key>        <string>$BUNDLE_ID</string>
@@ -256,6 +282,11 @@ cp "$REPO/Locky.icns" "$APP/Contents/Resources/Locky.icns"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
 ```
 
+This reproduces the instant **Locky - Lock Now.app**. The GUI **Locky
+Settings.app** is the same thing with a different `CFBundleName`/
+`CFBundleIdentifier` and one word added to the exec line:
+`exec "$LOCKY" --configure "$@"`.
+
 </details>
 
 ### 2. Add a global hotkey
@@ -263,20 +294,23 @@ cp "$REPO/Locky.icns" "$APP/Contents/Resources/Locky.icns"
 Using Shortcuts.app, which ships with macOS — no third-party tools:
 
 1. Open **Shortcuts** → **+** to create a new shortcut.
-2. Search the actions list for **Open App**, drag it in, and pick **Locky**.
+2. Search the actions list for **Open App**, drag it in, and pick **Locky Lock
+   Now** — *not* "Locky - Settings". A hotkey should lock instantly; "Locky
+   Settings" would open the settings window instead.
 3. Name the shortcut `Locky`.
 4. In the right-hand sidebar (ⓘ) choose **Add Keyboard Shortcut**, then press
    your combination.
 
 Pick something nobody hits by accident — ⌃⌥⌘L works well. The shortcut is
-global, so it fires from any app.
+global, so it fires from any app. (The hotkey uses whatever you last saved in
+the settings window, or the defaults if you've never opened it.)
 
-### Two modes, two hits
+### More launchers
 
-If you want both the fading and the permanent-banner mode a Spotlight hit away,
-run `./install.sh --banner`. It adds a second bundle, `Locky Banner.app`, that
-launches with `--banner`, so Spotlight gives you both "Locky" and "Locky
-Banner".
+`./install.sh --banner` adds a third bundle, `Locky Banner.app`, that launches
+straight into the permanent-banner mode (`--banner`). So Spotlight can give you
+"Locky - Settings" (settings window), "Locky - Lock Now" (instant) and "Locky
+Banner" (instant, banner pinned) — pick whichever you reach for.
 
 ### The icon
 
@@ -533,7 +567,7 @@ Three files matter:
 |---|---|
 | `locky.m` | the whole application — one Objective-C file, no headers |
 | `locky` | bash wrapper: build-on-demand, caffeinate lifecycle, then `exec`s the binary |
-| `install.sh` | one-command setup: builds, creates `Locky.app`, registers it |
+| `install.sh` | one-command setup: builds, creates the `.app` launchers, registers them |
 | `caffeinate.sh` | keep-awake helper, sourced by the wrapper; usable standalone |
 | `Locky.icns` | app icon, copied into the `.app` bundle |
 | `AGENTS.md` | install/usage guide for an AI coding agent helping someone set this up |
@@ -562,25 +596,26 @@ bundle redirects output to `.build/launch.log` in your checkout. Look there
 first. The usual cause is a moved checkout — the bundle hardcodes the repo path,
 so re-run `./install.sh`.
 
-**Locky doesn't appear in Spotlight.** Re-register it:
+**Locky doesn't appear in Spotlight.** Re-register the bundles:
 
 ```sh
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/Locky.app
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/Locky\ -\ Settings.app ~/Applications/Locky\ -\ Lock\ Now.app
 ```
 
-Then confirm it resolved. This is the check that matters, because it asks
+Then confirm they resolved. This is the check that matters, because it asks
 LaunchServices — the database Spotlight and Shortcuts actually launch apps
 through:
 
 ```sh
-osascript -e 'POSIX path of (path to application "Locky")'
+osascript -e 'POSIX path of (path to application "Locky - Settings")'
+osascript -e 'POSIX path of (path to application "Locky - Lock Now")'
 ```
 
 If you want to check the Spotlight *metadata* index as well, note that
-`mdfind -name Locky.app` does not reliably match app bundles. Use:
+`mdfind -name` does not reliably match app bundles. Use:
 
 ```sh
-mdfind "kMDItemFSName == 'Locky.app'"
+mdfind "kMDItemFSName == 'Locky - Settings.app' || kMDItemFSName == 'Locky - Lock Now.app'"
 ```
 
 **The overlay draws but doesn't take the keyboard.** Something is running the
@@ -603,9 +638,11 @@ strict mode; `0x12a` is `--no-strict`.
 ## Uninstall
 
 ```sh
-rm -rf ~/Applications/Locky.app
+rm -rf "$HOME/Applications/Locky - Settings.app"
+rm -rf "$HOME/Applications/Locky - Lock Now.app"
 rm -rf "$HOME/Applications/Locky Banner.app"   # if you ran install.sh --banner
 rm -f ~/Library/Logs/locky.log
+rm -rf ~/.config/locky              # saved settings-window choices
 rm -f /usr/local/bin/locky          # if you symlinked it
 rm -rf /path/to/your/locky-checkout
 ```
@@ -636,6 +673,17 @@ The non-obvious decisions, and the traps behind them:
   stays uncovered anyway, the covered screens show an amber notice telling you a
   full-screen app elsewhere isn't covered and to exit full-screen there. **The
   reliable fix is to exit full-screen on the external display before locking.**
+
+- **GUI vs. instant is two bundles, not launch detection.** An app can't tell
+  whether Finder, Spotlight or a Shortcut opened it — they all go through
+  LaunchServices identically. So the difference is baked into *which* bundle is
+  opened: `Locky - Settings.app` passes `--configure` (settings window first),
+  `Locky - Lock Now.app` passes nothing (instant). The settings window is built
+  and shown
+  *before* `-startLock` runs, so no keyboard is grabbed and no kiosk is applied
+  while it's up — closing it just quits. Choices persist to a plain file in
+  `~/.config/locky` rather than `NSUserDefaults`, because the two bundles have
+  different bundle IDs and wouldn't share a defaults domain.
 
 - **The app runs as `NSApplicationActivationPolicyRegular`, not `.accessory`.**
   This matters more than it looks: under `.accessory`, `setPresentationOptions:`
