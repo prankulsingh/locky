@@ -189,8 +189,7 @@ clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore \
 - **GUI settings live outside the repo.** The `--configure` window saves to
   `~/.config/locky/settings.plist`; both instant launchers read it, falling back
   to the code defaults in `locky.m` if it's absent. It is not tracked.
-- **The jumpscare and wallpaper images are never committed.** Images chosen in the
-  settings window are copied to `~/.config/locky/` (`jumpscare.png`, `wallpaper`);
-  the fallbacks looked up in the checkout, `pennywise.png` and `tdtes.jpeg`, are
-  not part of the repo.
-  With neither, that feature stays off.
+- **locky ships no jumpscare or wallpaper image.** Users choose their own in the
+  settings window. The file is read once, when picked, and copied to
+  `~/.config/locky/` (`jumpscare.png`, `wallpaper`) on "Lock now". Never commit
+  anyone's image. With none chosen, that feature stays off.

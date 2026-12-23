@@ -61,15 +61,15 @@ static const NSTimeInterval kThreatWindow   = 10.0;
 static const int           kClickBurst      = 2;
 static const NSTimeInterval kClickWindow    = 2.0;
 
-// Jumpscare. The image grows from a quarter of "covers the screen" to four times
+// Jumpscare. The image grows from an eighth of "covers the screen" to eight times
 // it while its opacity follows a normal curve, so it creeps in, hits at full size and
 // fully solid at the midpoint, and is gone again. Sigma keeps it
 // at least half visible for about a second, and well under 1% at either end, so
 // there is no pop as it starts or stops. The cooldown runs from when it disappears.
 static const NSTimeInterval kJumpscareSeconds  = 3.0;
 static const CGFloat        kJumpscareSigma    = 0.42;   // seconds
-static const CGFloat        kJumpscareMinScale = 0.25;
-static const CGFloat        kJumpscareMaxScale = 4.0;
+static const CGFloat        kJumpscareMinScale = 0.125;
+static const CGFloat        kJumpscareMaxScale = 8.0;
 static const NSTimeInterval kJumpscareCooldown = 60.0;
 
 #pragma mark - window
@@ -141,16 +141,23 @@ static BOOL ResolveSpaceSPI(void) {
 @property (nonatomic) BOOL scareOnLocked;    // jumpscare when the idle banner is woken
 @property (nonatomic) BOOL wallpaper;        // hide the desktop behind an image (off by default)
 @property (nonatomic, copy) NSString *wallpaperMode;  // "fill", "fit" or "stretch" (default)
+@property (nonatomic, copy) NSString *scareFile;      // the user's own files; nil = none
+@property (nonatomic, copy) NSString *wallpaperFile;  // picked, for display. See ReadPickedImage().
+// Why an enabled image could not be used; nil = fine. While set, that feature is
+// off. Saved, so the settings window can report it the next time it opens.
+@property (nonatomic, copy) NSString *scareError;
+@property (nonatomic, copy) NSString *wallpaperError;
 @end
 
 // Defined below main(); forward-declared here because -lockNow: calls them.
 static void LoadSettings(AppDelegate *d);
 static void SaveSettings(AppDelegate *d);
 static void WritePassword(NSString *pw);
-static NSString *SavedJumpscarePath(void);
 static NSString *JumpscarePath(void);
 static CGImageRef CreateJumpscareImage(NSData *png) CF_RETURNS_RETAINED;
-static NSString *SavedWallpaperPath(void);
+static NSData *ReadPickedImage(NSString *path, BOOL jumpscare, NSString **why);
+static NSString *SaveImageCopy(NSData *data, NSString *to);
+static void SaveImageError(NSString *key, NSString *error);
 static NSString *WallpaperPath(void);
 static CGImageRef CreateDecodedImage(NSData *data) CF_RETURNS_RETAINED;
 
@@ -207,11 +214,13 @@ static CGImageRef CreateDecodedImage(NSData *data) CF_RETURNS_RETAINED;
     NSButton *_cfgBanner, *_cfgStrict, *_cfgMute, *_cfgFocus, *_cfgLog;
     NSButton *_cfgScareThreat, *_cfgScareLocked;
     NSTextField *_cfgScareName;
-    NSData *_cfgScareData;    // a newly chosen PNG, not saved until "Lock now"
+    NSString *_cfgScareFile;  // chosen path, not saved until "Lock now"
     NSButton *_cfgWall, *_cfgWallChoose;
     NSArray<NSButton *> *_cfgWallModes;   // radio buttons; identifier = the mode
     NSTextField *_cfgWallName;
-    NSData *_cfgWallData;     // likewise
+    NSString *_cfgWallFile;   // likewise
+    NSData *_cfgScareData, *_cfgWallData;      // contents of a newly picked file
+    NSTextField *_cfgScareErr, *_cfgWallErr;   // red; hidden when there is no error
 
     id _wallImage;            // CGImage; nil = no wallpaper, the desktop shows through
 
@@ -440,16 +449,27 @@ static NSString *KeyLabel(NSEvent *e) {
 
     // Decoded now, not on first use: a scare that stalls on a PNG isn't one.
     if (self.scareOnThreat || self.scareOnLocked) {
-        NSString *path = JumpscarePath();
-        _scareImage = CFBridgingRelease(
-            CreateJumpscareImage([NSData dataWithContentsOfFile:path]));
-        if (!_scareImage) [self note:@"JUMPSCARE off, no usable PNG at %@", path];
+        if (!self.scareError)
+            _scareImage = CFBridgingRelease(
+                CreateJumpscareImage([NSData dataWithContentsOfFile:JumpscarePath()]));
+        // No file chosen is not an error: the jumpscare is on by default.
+        if (!_scareImage && !self.scareError && self.scareFile) {
+            self.scareError = @"locky’s saved copy of the image is missing or damaged. Choose it again.";
+            SaveImageError(@"scareError", self.scareError);
+        }
+        if (!_scareImage)
+            [self note:@"JUMPSCARE off, %@", self.scareError ?: @"no image chosen"];
     }
 
     if (self.wallpaper) {
-        _wallImage = CFBridgingRelease(
-            CreateDecodedImage([NSData dataWithContentsOfFile:WallpaperPath()]));
-        if (!_wallImage) [self note:@"WALLPAPER off, no usable image at %@", WallpaperPath()];
+        if (!self.wallpaperError)
+            _wallImage = CFBridgingRelease(
+                CreateDecodedImage([NSData dataWithContentsOfFile:WallpaperPath()]));
+        if (!_wallImage && !self.wallpaperError) {
+            self.wallpaperError = @"locky’s saved copy of the image is missing or damaged. Choose it again.";
+            SaveImageError(@"wallpaperError", self.wallpaperError);
+        }
+        if (!_wallImage) [self note:@"WALLPAPER off, %@", self.wallpaperError];
     }
 
     [self buildWindows];
@@ -604,6 +624,18 @@ static NSString *KeyLabel(NSEvent *e) {
     return row;
 }
 
+// A red line saying why an image was not used on the last lock, hidden if it was
+// fine. -chooseImage: reuses it for a pick that fails.
+- (NSTextField *)cfgError:(NSString *)error what:(NSString *)what {
+    NSTextField *l = [NSTextField wrappingLabelWithString:!error ? @"" :
+        [NSString stringWithFormat:@"⚠️ %@ was turned off for the last lock. %@", what, error]];
+    l.hidden = !error;
+    l.textColor = NSColor.systemRedColor;
+    l.preferredMaxLayoutWidth = 440;
+    [l.widthAnchor constraintLessThanOrEqualToConstant:440].active = YES;
+    return l;
+}
+
 // The --configure window: every CLI option as a control, prefilled from the
 // current values (code defaults, overlaid by whatever is saved in ~/.config/
 // locky). Shown with no kiosk and no focus-grab, so it behaves like any window.
@@ -642,9 +674,9 @@ static NSString *KeyLabel(NSEvent *e) {
     _cfgScareLocked = [NSButton checkboxWithTitle:@"Locked banner, when woken from idle" target:nil action:nil];
     _cfgScareThreat.state = self.scareOnThreat ? NSControlStateValueOn : NSControlStateValueOff;
     _cfgScareLocked.state = self.scareOnLocked ? NSControlStateValueOn : NSControlStateValueOff;
-    NSString *scare = JumpscarePath();
-    BOOL haveScare = [NSFileManager.defaultManager isReadableFileAtPath:scare];
-    _cfgScareName = [NSTextField labelWithString:haveScare ? scare.lastPathComponent : @"none chosen"];
+    _cfgScareFile = self.scareFile;
+    _cfgScareName = [NSTextField labelWithString:_cfgScareFile.lastPathComponent ?: @"none chosen"];
+    _cfgScareName.toolTip = _cfgScareFile;
     _cfgScareName.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_cfgScareName.widthAnchor constraintLessThanOrEqualToConstant:180].active = YES;
     NSButton *choose = [NSButton buttonWithTitle:@"Choose PNG…" target:self
@@ -653,11 +685,9 @@ static NSString *KeyLabel(NSEvent *e) {
 
     _cfgWall = [NSButton checkboxWithTitle:@"Show an image instead of my apps" target:nil action:nil];
     _cfgWall.state = self.wallpaper ? NSControlStateValueOn : NSControlStateValueOff;
-    NSString *wall = WallpaperPath();
-    BOOL haveWall = [NSFileManager.defaultManager isReadableFileAtPath:wall];
-    _cfgWallName = [NSTextField labelWithString:
-        !haveWall ? @"none chosen" :
-        [wall isEqualToString:SavedWallpaperPath()] ? @"saved image" : wall.lastPathComponent];
+    _cfgWallFile = self.wallpaperFile;
+    _cfgWallName = [NSTextField labelWithString:_cfgWallFile.lastPathComponent ?: @"none chosen"];
+    _cfgWallName.toolTip = _cfgWallFile;
     _cfgWallName.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_cfgWallName.widthAnchor constraintLessThanOrEqualToConstant:170].active = YES;
     _cfgWallChoose = [NSButton buttonWithTitle:@"Choose Image…" target:self
@@ -711,7 +741,11 @@ static NSString *KeyLabel(NSEvent *e) {
     buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     buttons.spacing = 12;
 
-    NSStackView *outer = [NSStackView stackViewWithViews:@[header, form, buttons]];
+    NSMutableArray<NSView *> *parts = [NSMutableArray arrayWithObject:header];
+    _cfgWallErr  = [self cfgError:self.wallpaperError what:@"Wallpaper"];
+    _cfgScareErr = [self cfgError:self.scareError what:@"Jumpscare"];
+    [parts addObjectsFromArray:@[_cfgWallErr, _cfgScareErr, form, buttons]];
+    NSStackView *outer = [NSStackView stackViewWithViews:parts];
     outer.orientation = NSUserInterfaceLayoutOrientationVertical;
     outer.alignment = NSLayoutAttributeLeading;
     outer.spacing = 18;
@@ -757,15 +791,28 @@ static NSString *KeyLabel(NSEvent *e) {
 #pragma clang diagnostic pop
     [panel beginSheetModalForWindow:_configWindow completionHandler:^(NSModalResponse resp) {
         if (resp != NSModalResponseOK) return;
-        NSData *data = [NSData dataWithContentsOfURL:panel.URL];
-        id image = CFBridgingRelease(wall ? CreateDecodedImage(data)
-                                          : CreateJumpscareImage(data));
-        if (!image) { NSBeep(); data = nil; }
-        name.stringValue = image ? panel.URL.lastPathComponent : @"not a usable image";
+        NSString *why = nil;
+        NSData *data = ReadPickedImage(panel.URL.path, !wall, &why);
+        NSTextField *red = wall ? self->_cfgWallErr : self->_cfgScareErr;
+        red.hidden = data != nil;
+        if (!data) {
+            NSBeep();
+            red.stringValue = [NSString stringWithFormat:@"⚠️ %@ image not changed. %@",
+                                                         wall ? @"Wallpaper" : @"Jumpscare", why];
+        }
+        // The red line came or went, so the window has to grow or shrink with it.
+        NSView *form = self->_configWindow.contentView.subviews.firstObject;
+        [self->_configWindow setContentSize:NSMakeSize(480, form.fittingSize.height + 40)];
+        if (!data) return;   // whatever was chosen before stays
+        NSString *path = panel.URL.path.stringByAbbreviatingWithTildeInPath;
+        name.stringValue = path.lastPathComponent;
+        name.toolTip = path;
         if (wall) {
+            self->_cfgWallFile = path;
             self->_cfgWallData = data;
-            if (image) self->_cfgWall.state = NSControlStateValueOn;
+            self->_cfgWall.state = NSControlStateValueOn;
         } else {
+            self->_cfgScareFile = path;
             self->_cfgScareData = data;
         }
     }];
@@ -775,15 +822,15 @@ static NSString *KeyLabel(NSEvent *e) {
 // next time, then hand off to the overlay. The password, if given, goes to
 // ~/pass.txt rather than the settings file.
 - (void)lockNow:(id)sender {
-    // Ticked but with no image to show, locking would leave the apps on view when
-    // the user expects them hidden. Ask for the image instead.
+    // Ticked but never given an image: ask for one.
     BOOL wall = _cfgWall.state == NSControlStateValueOn;
-    if (wall && !_cfgWallData &&
-        ![NSFileManager.defaultManager isReadableFileAtPath:WallpaperPath()]) {
+    if (wall && !_cfgWallFile) {
         [self chooseImage:_cfgWallChoose];
         return;
     }
     self.wallpaper = wall;
+    self.scareFile = _cfgScareFile;
+    self.wallpaperFile = _cfgWallFile;
     for (NSButton *b in _cfgWallModes)
         if (b.state == NSControlStateValueOn) self.wallpaperMode = b.identifier;
     if (_cfgTitle.stringValue.length) self.title = _cfgTitle.stringValue;
@@ -804,14 +851,10 @@ static NSString *KeyLabel(NSEvent *e) {
         WritePassword(_cfgPass.stringValue);
         self.password = _cfgPass.stringValue;
     }
+    // An earlier error stands until a new image is picked.
+    if (_cfgWallData)  self.wallpaperError = SaveImageCopy(_cfgWallData, WallpaperPath());
+    if (_cfgScareData) self.scareError     = SaveImageCopy(_cfgScareData, JumpscarePath());
     SaveSettings(self);
-    // A copy, not the path: reading the original later from Desktop, Documents
-    // or Downloads would raise a permission prompt, stuck behind the shield.
-    // (After SaveSettings, which creates the folder.)
-    if (_cfgScareData && ![_cfgScareData writeToFile:SavedJumpscarePath() atomically:YES])
-        fprintf(stderr, "locky: could not save the jumpscare image\n");
-    if (_cfgWallData && ![_cfgWallData writeToFile:SavedWallpaperPath() atomically:YES])
-        fprintf(stderr, "locky: could not save the wallpaper\n");
 
     _configWindow.delegate = nil;   // orderOut below must not read as a user close
     [_configWindow orderOut:nil];
@@ -1392,8 +1435,8 @@ static NSString *KeyLabel(NSEvent *e) {
     [self note:@"JUMPSCARE %@", why];
 
     // Odd count, so one sample lands exactly on the midpoint. The scale grows
-    // geometrically because that is what puts 1x there: halfway from 1/4x to 4x
-    // in even steps would be 2.125x.
+    // geometrically because that is what puts 1x there: halfway from 1/8x to 8x
+    // in even steps would be about 4x.
     const int samples = 61;
     NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
     NSMutableArray<NSNumber *> *scales = [NSMutableArray array];
@@ -1680,34 +1723,59 @@ static NSURL *SettingsURL(void) {
     return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"settings.plist"]];
 }
 
-// The jumpscare PNG picked in the settings window, copied next to the settings.
-static NSString *SavedJumpscarePath(void) {
+// locky's own copies of the two images, next to the settings. These are what the
+// overlay reads; see SaveImageCopy().
+static NSString *JumpscarePath(void) {
     return [SettingsURL().URLByDeletingLastPathComponent.path
                stringByAppendingPathComponent:@"jumpscare.png"];
 }
 
-// The saved image if there is one, else a default in the checkout (the binary is
-// in <repo>/.build). The defaults are not in the repo, so a fresh clone has none.
-static NSString *ImagePath(NSString *saved, NSString *fallback) {
-    if ([NSFileManager.defaultManager fileExistsAtPath:saved]) return saved;
-    NSString *repo = NSBundle.mainBundle.executablePath
-                         .stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
-    return [repo stringByAppendingPathComponent:fallback];
-}
-
-static NSString *JumpscarePath(void) {
-    return ImagePath(SavedJumpscarePath(), @"pennywise.png");
-}
-
-// The wallpaper picked in the settings window. No extension, since it can be any
-// image format; the decoder goes by content.
-static NSString *SavedWallpaperPath(void) {
+// No extension, since it can be any image format; the decoder goes by content.
+static NSString *WallpaperPath(void) {
     return [SettingsURL().URLByDeletingLastPathComponent.path
                stringByAppendingPathComponent:@"wallpaper"];
 }
 
-static NSString *WallpaperPath(void) {
-    return ImagePath(SavedWallpaperPath(), @"tdtes.jpeg");
+// Reads an image the user has just picked. This is the only time locky touches the
+// original: it may be in Desktop, Documents or Downloads, where macOS can ask for
+// permission, and that has to happen while the user is choosing, not while they
+// are trying to lock. Returns nil and the reason if it can't be used.
+static NSData *ReadPickedImage(NSString *path, BOOL jumpscare, NSString **why) {
+    NSError *err = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&err];
+    if (!data) {
+        BOOL denied = [err.domain isEqualToString:NSCocoaErrorDomain] &&
+                      err.code == NSFileReadNoPermissionError;
+        *why = !denied ? err.localizedDescription : [err.localizedDescription
+            stringByAppendingString:@" Allow it in System Settings → Privacy & Security → "
+                                     "Files & Folders, then choose it again."];
+        return nil;
+    }
+    if (!CFBridgingRelease(jumpscare ? CreateJumpscareImage(data) : CreateDecodedImage(data))) {
+        *why = [NSString stringWithFormat:@"“%@” is not a usable image.", path.lastPathComponent];
+        return nil;
+    }
+    return data;
+}
+
+// Writes locky's own copy, which is all the overlay ever reads. Returns nil if it
+// worked, or the reason.
+static NSString *SaveImageCopy(NSData *data, NSString *to) {
+    [NSFileManager.defaultManager createDirectoryAtPath:to.stringByDeletingLastPathComponent
+                            withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSError *err = nil;
+    if ([data writeToFile:to options:NSDataWritingAtomic error:&err]) return nil;
+    return [err.localizedDescription stringByAppendingString:@" Choose the image again."];
+}
+
+// Updates just this key. SaveSettings() here would also write out whatever
+// one-off command-line flags this run was started with.
+static void SaveImageError(NSString *key, NSString *error) {
+    NSMutableDictionary *s =
+        [[NSDictionary dictionaryWithContentsOfURL:SettingsURL() error:NULL] mutableCopy];
+    if (!s) return;
+    s[key] = error;
+    [s writeToURL:SettingsURL() error:NULL];
 }
 
 // The "thumbnail" call decodes immediately, honours a photo's rotation and caps
@@ -1771,6 +1839,10 @@ static void LoadSettings(AppDelegate *d) {
     if ((v = s[@"logging"]))   d.logging   = [v boolValue];
     if ((v = s[@"scareOnThreat"])) d.scareOnThreat = [v boolValue];
     if ((v = s[@"wallpaper"]))     d.wallpaper     = [v boolValue];
+    if ([(v = s[@"scareFile"]) isKindOfClass:NSString.class] && [v length])     d.scareFile = v;
+    if ([(v = s[@"wallpaperFile"]) isKindOfClass:NSString.class] && [v length]) d.wallpaperFile = v;
+    if ([(v = s[@"scareError"]) isKindOfClass:NSString.class] && [v length])     d.scareError = v;
+    if ([(v = s[@"wallpaperError"]) isKindOfClass:NSString.class] && [v length]) d.wallpaperError = v;
     if ((v = s[@"wallpaperMode"])) {
         // Anything unrecognised keeps the default, so one radio is always on.
         if ([@[@"fill", @"fit", @"stretch"] containsObject:v]) d.wallpaperMode = v;
@@ -1795,6 +1867,10 @@ static void SaveSettings(AppDelegate *d) {
         @"scareOnLocked": @(d.scareOnLocked),
         @"wallpaper":     @(d.wallpaper),
         @"wallpaperMode": d.wallpaperMode ?: @"stretch",
+        @"scareFile":     d.scareFile ?: @"",
+        @"wallpaperFile": d.wallpaperFile ?: @"",
+        @"scareError":     d.scareError ?: @"",
+        @"wallpaperError": d.wallpaperError ?: @"",
     };
     NSURL *url = SettingsURL();
     [[NSFileManager defaultManager] createDirectoryAtURL:url.URLByDeletingLastPathComponent

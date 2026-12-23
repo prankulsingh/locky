@@ -496,10 +496,11 @@ in the [settings window](#the-settings-window):
 - **Jumpscare on: Locked banner** — when input brings the banner back from
   [idle](#idle-mode). Off by default. It doesn't fire at launch, and never fires
   with the banner pinned, since a pinned banner never goes idle.
-- **Jumpscare image** — any PNG.
+- **Jumpscare image** — any PNG of your own. locky doesn't ship one, so nothing
+  plays until you choose it.
 
 Untick both to turn it off. It lasts exactly **3 seconds**: opacity follows a
-normal curve (σ = 0.42s) while the image grows from ¼x to 4x. **1x means "covers
+normal curve (σ = 0.42s) while the image grows from ⅛x to 8x. **1x means "covers
 the whole screen"**, not the image's own size, and lands at the midpoint along
 with full opacity. Proportions are kept, so whatever overhangs is cropped.
 Afterwards it stays quiet for **1 minute**, whichever trigger fired it.
@@ -508,10 +509,16 @@ Transparent margins are trimmed before sizing, so it's the visible picture that
 covers the screen. Any other transparent areas stay see-through. The password
 still works while the image is up.
 
-The PNG you choose is copied to `~/.config/locky/jumpscare.png`, so you can move
-or delete the original. Until you choose one, locky looks for `pennywise.png` in
-the checkout. That file isn't part of the repo, so a fresh clone has no image and
-shows no jumpscare until you pick one.
+locky reads the PNG once, when you pick it, and keeps its own copy in
+`~/.config/locky/jumpscare.png` once you press **Lock now**. If macOS wants
+permission for the folder it's in, that's when it asks, never while locking. You
+can move or delete the original afterwards; if you edit it, pick it again.
+
+**If a picked image can't be read**, the settings window says why in red and keeps
+the previous one. **If locky's own copy can't be used at lock time**, it still
+locks, just without the jumpscare, and the settings window shows the reason in
+red the next time you open it. The jumpscare stays off until you pick an image
+again.
 
 ---
 
@@ -535,11 +542,10 @@ different shapes:
 | **Fit** | kept | the whole image is visible; the empty space is solid black |
 | **Stretch** (default) | distorted | the whole image covers the whole screen |
 
-The image is copied to
-`~/.config/locky/wallpaper`, so you can move or delete the original. Until you
-choose one, locky looks for `tdtes.jpeg` in the checkout, which is gitignored, so
-a fresh clone has no default. If no image can be loaded, locky falls back to the
-normal see-through overlay and logs it.
+Bring your own image; locky doesn't ship one. As with the jumpscare, it is read
+once when you pick it and kept as a copy (`~/.config/locky/wallpaper`), and errors
+show in red in the settings window. If the copy can't be used at lock time, locky
+falls back to the normal see-through overlay, **so your apps are visible again**.
 
 ---
 
@@ -572,7 +578,7 @@ eaten above locky. Read it as:
 | `THREAT modifier (2/3)` | a probe was scored; 3 in 10s triggers lockdown |
 | `LOCKDOWN start 120s (#1)` | the screen went black; `#2` and later last 300s |
 | `JUMPSCARE threat` / `JUMPSCARE banner` | the jumpscare played, and which trigger fired it |
-| `WALLPAPER off, …` | the wallpaper is on but its image could not be loaded |
+| `WALLPAPER off, …` / `JUMPSCARE off, …` | its image could not be used, and why |
 | `AUDIO muted` / `AUDIO restored` | the speakers, on the way in and out |
 | `COVERAGE a full-screen app …` | a secondary display couldn't be covered (see Design notes) |
 | modifiers, no key, then **nothing at all** | `SIGKILL` — force quit |
