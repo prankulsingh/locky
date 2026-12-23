@@ -61,15 +61,15 @@ static const NSTimeInterval kThreatWindow   = 10.0;
 static const int           kClickBurst      = 2;
 static const NSTimeInterval kClickWindow    = 2.0;
 
-// Jumpscare. The image grows from an eighth of "covers the screen" to eight times
+// Jumpscare. The image grows from 1/16 of "covers the screen" to 16 times
 // it while its opacity follows a normal curve, so it creeps in, hits at full size and
 // fully solid at the midpoint, and is gone again. Sigma keeps it
-// at least half visible for about a second, and well under 1% at either end, so
+// at least half visible for about 0.8s, and well under 1% at either end, so
 // there is no pop as it starts or stops. The cooldown runs from when it disappears.
 static const NSTimeInterval kJumpscareSeconds  = 3.0;
-static const CGFloat        kJumpscareSigma    = 0.42;   // seconds
-static const CGFloat        kJumpscareMinScale = 0.125;
-static const CGFloat        kJumpscareMaxScale = 8.0;
+static const CGFloat        kJumpscareSigma    = 0.33;   // seconds
+static const CGFloat        kJumpscareMinScale = 0.0625;
+static const CGFloat        kJumpscareMaxScale = 16.0;
 static const NSTimeInterval kJumpscareCooldown = 60.0;
 
 #pragma mark - window
@@ -1435,8 +1435,8 @@ static NSString *KeyLabel(NSEvent *e) {
     [self note:@"JUMPSCARE %@", why];
 
     // Odd count, so one sample lands exactly on the midpoint. The scale grows
-    // geometrically because that is what puts 1x there: halfway from 1/8x to 8x
-    // in even steps would be about 4x.
+    // geometrically because that is what puts 1x there: halfway from 1/16x to
+    // 16x in even steps would be about 8x.
     const int samples = 61;
     NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
     NSMutableArray<NSNumber *> *scales = [NSMutableArray array];

@@ -500,7 +500,7 @@ in the [settings window](#the-settings-window):
   plays until you choose it.
 
 Untick both to turn it off. It lasts exactly **3 seconds**: opacity follows a
-normal curve (σ = 0.42s) while the image grows from ⅛x to 8x. **1x means "covers
+normal curve (σ = 0.33s) while the image grows from 1/16x to 16x. **1x means "covers
 the whole screen"**, not the image's own size, and lands at the midpoint along
 with full opacity. Proportions are kept, so whatever overhangs is cropped.
 Afterwards it stays quiet for **1 minute**, whichever trigger fired it.
