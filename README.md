@@ -30,6 +30,8 @@ run. Any key, click or mouse move brings it straight back.
 - [Keyboard hardening](#keyboard-hardening)
 - [Muting](#muting)
 - [Lockdown mode](#lockdown-mode)
+- [Jumpscare mode](#jumpscare-mode)
+- [Wallpaper](#wallpaper)
 - [Forensics log](#forensics-log)
 - [Keeping the Mac awake](#keeping-the-mac-awake)
 - [How it works](#how-it-works)
@@ -194,7 +196,9 @@ locky --no-strict --debug               # troubleshooting
 `locky --configure` (and the **Locky - Settings** launcher that Spotlight/Finder
 open) shows a plain window with every option above as a control — opacity slider,
 title/subtitle fields, the idle delay, the kiosk and mute toggles, the
-⌘-hatch key, and a field to set a new password. Nothing is locked and no
+⌘-hatch key, and a field to set a new password — plus the
+[jumpscare](#jumpscare-mode) and [wallpaper](#wallpaper), which are only
+configurable here. Nothing is locked and no
 keyboard is grabbed until you press **Lock now**; until then it's an ordinary
 window you can close to back out. It needs no permissions.
 
@@ -482,6 +486,63 @@ speakers back after two minutes just invites a second attempt.
 
 ---
 
+## Jumpscare mode
+
+Flashes a PNG across every screen at whoever is poking at the machine. Set it up
+in the [settings window](#the-settings-window):
+
+- **Jumpscare on: Threat Detected** — when a [lockdown](#lockdown-mode) starts.
+  On by default.
+- **Jumpscare on: Locked banner** — when input brings the banner back from
+  [idle](#idle-mode). Off by default. It doesn't fire at launch, and never fires
+  with the banner pinned, since a pinned banner never goes idle.
+- **Jumpscare image** — any PNG.
+
+Untick both to turn it off. It lasts exactly **3 seconds**: opacity follows a
+normal curve (σ = 0.42s) while the image grows from ¼x to 4x. **1x means "covers
+the whole screen"**, not the image's own size, and lands at the midpoint along
+with full opacity. Proportions are kept, so whatever overhangs is cropped.
+Afterwards it stays quiet for **1 minute**, whichever trigger fired it.
+
+Transparent margins are trimmed before sizing, so it's the visible picture that
+covers the screen. Any other transparent areas stay see-through. The password
+still works while the image is up.
+
+The PNG you choose is copied to `~/.config/locky/jumpscare.png`, so you can move
+or delete the original. Until you choose one, locky looks for `pennywise.png` in
+the checkout. That file isn't part of the repo, so a fresh clone has no image and
+shows no jumpscare until you pick one.
+
+---
+
+## Wallpaper
+
+Shows an image instead of your running apps while locked. Off by default. Tick
+**Wallpaper** in the [settings window](#the-settings-window) and choose an image.
+
+With it on, the background never changes: no tint, and no fade to black in
+[lockdown](#lockdown-mode). Only the text changes between the locked banner and
+**Threat Detected**, with a soft shadow so it stays readable on a pale image. The
+opacity setting has no effect. [Idle](#idle-mode) still fades the text to the
+corner lock, leaving just the wallpaper, and the jumpscare plays on top of it.
+
+**Wallpaper size** decides what happens when the image and the screen have
+different shapes:
+
+| | Proportions | Result |
+|---|---|---|
+| **Fill** | kept | covers the screen; whatever overhangs is cropped |
+| **Fit** | kept | the whole image is visible; the empty space is solid black |
+| **Stretch** (default) | distorted | the whole image covers the whole screen |
+
+The image is copied to
+`~/.config/locky/wallpaper`, so you can move or delete the original. Until you
+choose one, locky looks for `tdtes.jpeg` in the checkout, which is gitignored, so
+a fresh clone has no default. If no image can be loaded, locky falls back to the
+normal see-through overlay and logs it.
+
+---
+
 ## Forensics log
 
 locky appends to `~/Library/Logs/locky.log`: modifier keystrokes, which app took
@@ -510,6 +571,8 @@ eaten above locky. Read it as:
 | `FOCUS lost to Terminal` | went out through Spotlight |
 | `THREAT modifier (2/3)` | a probe was scored; 3 in 10s triggers lockdown |
 | `LOCKDOWN start 120s (#1)` | the screen went black; `#2` and later last 300s |
+| `JUMPSCARE threat` / `JUMPSCARE banner` | the jumpscare played, and which trigger fired it |
+| `WALLPAPER off, …` | the wallpaper is on but its image could not be loaded |
 | `AUDIO muted` / `AUDIO restored` | the speakers, on the way in and out |
 | `COVERAGE a full-screen app …` | a secondary display couldn't be covered (see Design notes) |
 | modifiers, no key, then **nothing at all** | `SIGKILL` — force quit |
@@ -642,7 +705,7 @@ rm -rf "$HOME/Applications/Locky - Settings.app"
 rm -rf "$HOME/Applications/Locky - Lock Now.app"
 rm -rf "$HOME/Applications/Locky Banner.app"   # if you ran install.sh --banner
 rm -f ~/Library/Logs/locky.log
-rm -rf ~/.config/locky              # saved settings-window choices
+rm -rf ~/.config/locky              # saved settings-window choices + jumpscare and wallpaper images
 rm -f /usr/local/bin/locky          # if you symlinked it
 rm -rf /path/to/your/locky-checkout
 ```

@@ -61,6 +61,17 @@ static const NSTimeInterval kThreatWindow   = 10.0;
 static const int           kClickBurst      = 2;
 static const NSTimeInterval kClickWindow    = 2.0;
 
+// Jumpscare. The image grows from a quarter of "covers the screen" to four times
+// it while its opacity follows a normal curve, so it creeps in, hits at full size and
+// fully solid at the midpoint, and is gone again. Sigma keeps it
+// at least half visible for about a second, and well under 1% at either end, so
+// there is no pop as it starts or stops. The cooldown runs from when it disappears.
+static const NSTimeInterval kJumpscareSeconds  = 3.0;
+static const CGFloat        kJumpscareSigma    = 0.42;   // seconds
+static const CGFloat        kJumpscareMinScale = 0.25;
+static const CGFloat        kJumpscareMaxScale = 4.0;
+static const NSTimeInterval kJumpscareCooldown = 60.0;
+
 #pragma mark - window
 
 // Borderless windows refuse key status by default; we need typed input.
@@ -126,12 +137,22 @@ static BOOL ResolveSpaceSPI(void) {
 @property (nonatomic, copy) NSString *escapeKey;  // ⌘<key> quits; nil (default) = none
 @property (nonatomic) BOOL muting;           // silence the speakers (on by default)
 @property (nonatomic) NSTimeInterval idleDelay;
+@property (nonatomic) BOOL scareOnThreat;    // jumpscare when a lockdown starts (default)
+@property (nonatomic) BOOL scareOnLocked;    // jumpscare when the idle banner is woken
+@property (nonatomic) BOOL wallpaper;        // hide the desktop behind an image (off by default)
+@property (nonatomic, copy) NSString *wallpaperMode;  // "fill", "fit" or "stretch" (default)
 @end
 
 // Defined below main(); forward-declared here because -lockNow: calls them.
 static void LoadSettings(AppDelegate *d);
 static void SaveSettings(AppDelegate *d);
 static void WritePassword(NSString *pw);
+static NSString *SavedJumpscarePath(void);
+static NSString *JumpscarePath(void);
+static CGImageRef CreateJumpscareImage(NSData *png) CF_RETURNS_RETAINED;
+static NSString *SavedWallpaperPath(void);
+static NSString *WallpaperPath(void);
+static CGImageRef CreateDecodedImage(NSData *data) CF_RETURNS_RETAINED;
 
 @implementation AppDelegate {
     NSMutableArray<OverlayWindow *> *_windows;
@@ -184,6 +205,18 @@ static void WritePassword(NSString *pw);
     NSSecureTextField *_cfgPass;
     NSSlider *_cfgAlpha;
     NSButton *_cfgBanner, *_cfgStrict, *_cfgMute, *_cfgFocus, *_cfgLog;
+    NSButton *_cfgScareThreat, *_cfgScareLocked;
+    NSTextField *_cfgScareName;
+    NSData *_cfgScareData;    // a newly chosen PNG, not saved until "Lock now"
+    NSButton *_cfgWall, *_cfgWallChoose;
+    NSArray<NSButton *> *_cfgWallModes;   // radio buttons; identifier = the mode
+    NSTextField *_cfgWallName;
+    NSData *_cfgWallData;     // likewise
+
+    id _wallImage;            // CGImage; nil = no wallpaper, the desktop shows through
+
+    id _scareImage;           // CGImage, decoded up front; nil = no jumpscare
+    CFTimeInterval _scareReadyAt;   // earliest time the next one may start
 }
 
 #pragma mark - volume
@@ -405,6 +438,20 @@ static NSString *KeyLabel(NSEvent *e) {
     _lastActivity = NSDate.timeIntervalSinceReferenceDate;
     _lastMouse = NSEvent.mouseLocation;
 
+    // Decoded now, not on first use: a scare that stalls on a PNG isn't one.
+    if (self.scareOnThreat || self.scareOnLocked) {
+        NSString *path = JumpscarePath();
+        _scareImage = CFBridgingRelease(
+            CreateJumpscareImage([NSData dataWithContentsOfFile:path]));
+        if (!_scareImage) [self note:@"JUMPSCARE off, no usable PNG at %@", path];
+    }
+
+    if (self.wallpaper) {
+        _wallImage = CFBridgingRelease(
+            CreateDecodedImage([NSData dataWithContentsOfFile:WallpaperPath()]));
+        if (!_wallImage) [self note:@"WALLPAPER off, no usable image at %@", WallpaperPath()];
+    }
+
     [self buildWindows];
 
     // occlusionState is stale at build; re-dump once the compositor has settled
@@ -591,6 +638,44 @@ static NSString *KeyLabel(NSEvent *e) {
     _cfgFocus.state  = self.grabFocus ? NSControlStateValueOn : NSControlStateValueOff;
     _cfgLog.state    = self.logging   ? NSControlStateValueOn : NSControlStateValueOff;
 
+    _cfgScareThreat = [NSButton checkboxWithTitle:@"Threat Detected" target:nil action:nil];
+    _cfgScareLocked = [NSButton checkboxWithTitle:@"Locked banner, when woken from idle" target:nil action:nil];
+    _cfgScareThreat.state = self.scareOnThreat ? NSControlStateValueOn : NSControlStateValueOff;
+    _cfgScareLocked.state = self.scareOnLocked ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *scare = JumpscarePath();
+    BOOL haveScare = [NSFileManager.defaultManager isReadableFileAtPath:scare];
+    _cfgScareName = [NSTextField labelWithString:haveScare ? scare.lastPathComponent : @"none chosen"];
+    _cfgScareName.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [_cfgScareName.widthAnchor constraintLessThanOrEqualToConstant:180].active = YES;
+    NSButton *choose = [NSButton buttonWithTitle:@"Choose PNG…" target:self
+                                          action:@selector(chooseImage:)];
+    NSStackView *scareRow = [NSStackView stackViewWithViews:@[choose, _cfgScareName]];
+
+    _cfgWall = [NSButton checkboxWithTitle:@"Show an image instead of my apps" target:nil action:nil];
+    _cfgWall.state = self.wallpaper ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *wall = WallpaperPath();
+    BOOL haveWall = [NSFileManager.defaultManager isReadableFileAtPath:wall];
+    _cfgWallName = [NSTextField labelWithString:
+        !haveWall ? @"none chosen" :
+        [wall isEqualToString:SavedWallpaperPath()] ? @"saved image" : wall.lastPathComponent];
+    _cfgWallName.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [_cfgWallName.widthAnchor constraintLessThanOrEqualToConstant:170].active = YES;
+    _cfgWallChoose = [NSButton buttonWithTitle:@"Choose Image…" target:self
+                                        action:@selector(chooseImage:)];
+    NSStackView *wallRow = [NSStackView stackViewWithViews:@[_cfgWallChoose, _cfgWallName]];
+    NSMutableArray<NSButton *> *modes = [NSMutableArray array];
+    for (NSString *mode in @[@"fill", @"fit", @"stretch"]) {
+        NSButton *b = [NSButton radioButtonWithTitle:mode.capitalizedString target:self
+                                              action:@selector(wallpaperModePicked:)];
+        b.identifier = mode;
+        b.state = [mode isEqualToString:self.wallpaperMode] ? NSControlStateValueOn
+                                                            : NSControlStateValueOff;
+        [modes addObject:b];
+    }
+    _cfgWallModes = modes;
+    NSStackView *modeRow = [NSStackView stackViewWithViews:modes];
+    modeRow.spacing = 16;
+
     NSTextField *header = [NSTextField labelWithString:@"Review settings, then Lock now."];
     header.font = [NSFont systemFontOfSize:13];
     header.textColor = NSColor.secondaryLabelColor;
@@ -607,6 +692,12 @@ static NSString *KeyLabel(NSEvent *e) {
         [self cfgRow:@"" control:_cfgMute],
         [self cfgRow:@"" control:_cfgFocus],
         [self cfgRow:@"" control:_cfgLog],
+        [self cfgRow:@"Jumpscare on"    control:_cfgScareThreat],
+        [self cfgRow:@""                control:_cfgScareLocked],
+        [self cfgRow:@"Jumpscare image" control:scareRow],
+        [self cfgRow:@"Wallpaper"       control:_cfgWall],
+        [self cfgRow:@"Wallpaper image" control:wallRow],
+        [self cfgRow:@"Wallpaper size"  control:modeRow],
     ]];
     form.orientation = NSUserInterfaceLayoutOrientationVertical;
     form.alignment = NSLayoutAttributeLeading;
@@ -640,6 +731,7 @@ static NSString *KeyLabel(NSEvent *e) {
         [outer.trailingAnchor constraintEqualToAnchor:win.contentView.trailingAnchor constant:-20],
         [outer.topAnchor      constraintEqualToAnchor:win.contentView.topAnchor constant:20],
     ]];
+    [win setContentSize:NSMakeSize(480, outer.fittingSize.height + 40)];  // 20pt margins
     [win center];
     _configWindow = win;
 
@@ -648,10 +740,52 @@ static NSString *KeyLabel(NSEvent *e) {
     [win makeFirstResponder:_cfgTitle];
 }
 
+// Empty on purpose: AppKit only treats radio buttons as one group when they share
+// an action. The choice is read in -lockNow:, like every other control.
+- (void)wallpaperModePicked:(id)sender {}
+
+// Shared by both "Choose…" buttons; the sender says which image it is for.
+- (void)chooseImage:(id)sender {
+    BOOL wall = sender == _cfgWallChoose;
+    NSTextField *name = wall ? _cfgWallName : _cfgScareName;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    // The replacement, allowedContentTypes, would mean linking one more
+    // framework just to name a type.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    panel.allowedFileTypes = wall ? @[@"public.image"] : @[@"png"];
+#pragma clang diagnostic pop
+    [panel beginSheetModalForWindow:_configWindow completionHandler:^(NSModalResponse resp) {
+        if (resp != NSModalResponseOK) return;
+        NSData *data = [NSData dataWithContentsOfURL:panel.URL];
+        id image = CFBridgingRelease(wall ? CreateDecodedImage(data)
+                                          : CreateJumpscareImage(data));
+        if (!image) { NSBeep(); data = nil; }
+        name.stringValue = image ? panel.URL.lastPathComponent : @"not a usable image";
+        if (wall) {
+            self->_cfgWallData = data;
+            if (image) self->_cfgWall.state = NSControlStateValueOn;
+        } else {
+            self->_cfgScareData = data;
+        }
+    }];
+}
+
 // "Lock now": read every control back into the live settings, persist them for
 // next time, then hand off to the overlay. The password, if given, goes to
 // ~/pass.txt rather than the settings file.
 - (void)lockNow:(id)sender {
+    // Ticked but with no image to show, locking would leave the apps on view when
+    // the user expects them hidden. Ask for the image instead.
+    BOOL wall = _cfgWall.state == NSControlStateValueOn;
+    if (wall && !_cfgWallData &&
+        ![NSFileManager.defaultManager isReadableFileAtPath:WallpaperPath()]) {
+        [self chooseImage:_cfgWallChoose];
+        return;
+    }
+    self.wallpaper = wall;
+    for (NSButton *b in _cfgWallModes)
+        if (b.state == NSControlStateValueOn) self.wallpaperMode = b.identifier;
     if (_cfgTitle.stringValue.length) self.title = _cfgTitle.stringValue;
     self.subtitle  = _cfgSub.stringValue;
     self.alpha     = _cfgAlpha.doubleValue;
@@ -664,11 +798,20 @@ static NSString *KeyLabel(NSEvent *e) {
     self.muting    = _cfgMute.state   == NSControlStateValueOn;
     self.grabFocus = _cfgFocus.state  == NSControlStateValueOn;
     self.logging   = _cfgLog.state    == NSControlStateValueOn;
+    self.scareOnThreat = _cfgScareThreat.state == NSControlStateValueOn;
+    self.scareOnLocked = _cfgScareLocked.state == NSControlStateValueOn;
     if (_cfgPass.stringValue.length) {
         WritePassword(_cfgPass.stringValue);
         self.password = _cfgPass.stringValue;
     }
     SaveSettings(self);
+    // A copy, not the path: reading the original later from Desktop, Documents
+    // or Downloads would raise a permission prompt, stuck behind the shield.
+    // (After SaveSettings, which creates the folder.)
+    if (_cfgScareData && ![_cfgScareData writeToFile:SavedJumpscarePath() atomically:YES])
+        fprintf(stderr, "locky: could not save the jumpscare image\n");
+    if (_cfgWallData && ![_cfgWallData writeToFile:SavedWallpaperPath() atomically:YES])
+        fprintf(stderr, "locky: could not save the wallpaper\n");
 
     _configWindow.delegate = nil;   // orderOut below must not read as a user close
     [_configWindow orderOut:nil];
@@ -934,13 +1077,29 @@ static NSString *KeyLabel(NSEvent *e) {
     content.wantsLayer = YES;  // composited alpha, or the fades judder
     window.contentView = content;
 
+    // Behind everything and never faded, so it hides the desktop throughout. The
+    // solid black fills the empty space "fit" leaves, and any transparency the
+    // image has of its own.
+    if (_wallImage) {
+        CALayer *wall = [CALayer layer];
+        wall.frame = content.bounds;
+        wall.backgroundColor = NSColor.blackColor.CGColor;
+        wall.contents = _wallImage;
+        wall.contentsGravity =
+            [self.wallpaperMode isEqualToString:@"fill"] ? kCAGravityResizeAspectFill :
+            [self.wallpaperMode isEqualToString:@"fit"]  ? kCAGravityResizeAspect :
+                                                           kCAGravityResize;
+        wall.masksToBounds = YES;   // "fill" overhangs
+        wall.zPosition = -1000;
+        [content.layer addSublayer:wall];
+    }
+
     NSView *backdrop = [[NSView alloc] initWithFrame:content.bounds];
     backdrop.wantsLayer = YES;
     // Full black in lockdown, so a display plugged in mid-lockdown comes up
     // just as dark as the others rather than a helpful window onto the desktop.
     backdrop.layer.backgroundColor =
-        [NSColor.blackColor colorWithAlphaComponent:
-            _inLockdown ? 1.0 : self.alpha].CGColor;
+        [NSColor.blackColor colorWithAlphaComponent:[self backdropAlpha]].CGColor;
     backdrop.translatesAutoresizingMaskIntoConstraints = NO;
     backdrop.alphaValue = _awake ? 1.0 : 0.0;
     [content addSubview:backdrop];
@@ -1055,6 +1214,16 @@ static NSString *KeyLabel(NSEvent *e) {
     ]];
     [_corners addObject:corner];
 
+    // With no tint behind it, white text would vanish on a pale wallpaper.
+    if (_wallImage) {
+        for (NSView *v in @[stack, corner]) {
+            NSShadow *shadow = [[NSShadow alloc] init];
+            shadow.shadowColor = [NSColor.blackColor colorWithAlphaComponent:0.9];
+            shadow.shadowBlurRadius = 8;
+            v.shadow = shadow;
+        }
+    }
+
     // Clicking anywhere on this screen's overlay moves the caret here.
     NSClickGestureRecognizer *click =
         [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(overlayClicked:)];
@@ -1135,14 +1304,22 @@ static NSString *KeyLabel(NSEvent *e) {
     if (_threatScore >= kThreatThreshold) [self enterLockdown];
 }
 
+// How dark the tint is right now. A wallpaper already hides the desktop, so it is
+// left untouched in every state and only the text changes, lockdown included.
+- (CGFloat)backdropAlpha {
+    if (_wallImage) return 0.0;
+    return _inLockdown ? 1.0 : self.alpha;
+}
+
 // The idle fade animates each view's alphaValue, which is already spoken for —
 // it's what hides the banner. Lockdown changes a different thing: the tint's own
 // opacity, living in the layer's background colour. Layer-backed views suppress
 // implicit animations, so this is an explicit one. The model value is set first
 // and the animation added second, which is the ordering that stops the layer
 // snapping back to where it started when the animation finishes.
-- (void)fadeBackdropsTo:(CGFloat)alpha {
-    CGColorRef to = [NSColor.blackColor colorWithAlphaComponent:alpha].CGColor;
+- (void)fadeBackdrops {
+    NSColor *tint = [NSColor.blackColor colorWithAlphaComponent:[self backdropAlpha]];
+    CGColorRef to = tint.CGColor;
     for (NSView *v in _backdrops) {
         CABasicAnimation *fade =
             [CABasicAnimation animationWithKeyPath:@"backgroundColor"];
@@ -1174,7 +1351,8 @@ static NSString *KeyLabel(NSEvent *e) {
     for (NSTextField *l in _icons)  l.stringValue = @"🚨";
     for (NSTextField *l in _titles) l.stringValue = @"Threat Detected";
     for (NSTextField *l in _subs)   l.stringValue = @"Initiating Lockdown Mode";
-    [self fadeBackdropsTo:1.0];
+    [self fadeBackdrops];
+    if (self.scareOnThreat) [self jumpscare:@"threat"];
 
     // No countdown on screen, on purpose: a visible timer tells whoever is
     // standing there exactly how long they need to wait.
@@ -1195,10 +1373,67 @@ static NSString *KeyLabel(NSEvent *e) {
     for (NSTextField *l in _icons)  l.stringValue = @"🔒";
     for (NSTextField *l in _titles) l.stringValue = self.title;
     for (NSTextField *l in _subs)   l.stringValue = self.subtitle;
-    [self fadeBackdropsTo:self.alpha];
+    [self fadeBackdrops];
 
     // Audio is deliberately left muted until we quit; see enterLockdown.
     _lastActivity = NSDate.timeIntervalSinceReferenceDate;
+}
+
+#pragma mark jumpscare
+
+// Bare layers rather than views, so there is nothing to hit-test: clicks still
+// reach the overlay and typing still reaches the password field underneath.
+// Nothing is painted behind the image, so its transparent parts show whatever
+// the overlay is showing.
+- (void)jumpscare:(NSString *)why {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_quitting || !_scareImage || now < _scareReadyAt) return;
+    _scareReadyAt = now + kJumpscareSeconds + kJumpscareCooldown;
+    [self note:@"JUMPSCARE %@", why];
+
+    // Odd count, so one sample lands exactly on the midpoint. The scale grows
+    // geometrically because that is what puts 1x there: halfway from 1/4x to 4x
+    // in even steps would be 2.125x.
+    const int samples = 61;
+    NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *scales = [NSMutableArray array];
+    for (int i = 0; i < samples; i++) {
+        CGFloat t = (CGFloat)i / (samples - 1);
+        CGFloat z = (t - 0.5) * kJumpscareSeconds / kJumpscareSigma;
+        [alphas addObject:@(exp(-0.5 * z * z))];
+        [scales addObject:@(kJumpscareMinScale *
+                            pow(kJumpscareMaxScale / kJumpscareMinScale, t))];
+    }
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = alphas;
+    CAKeyframeAnimation *grow = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    grow.values = scales;
+    CAAnimationGroup *both = [CAAnimationGroup animation];
+    both.animations = @[fade, grow];
+    both.duration = kJumpscareSeconds;
+
+    CGImageRef image = (__bridge CGImageRef)_scareImage;
+    CGFloat iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        for (CALayer *l in layers) [l removeFromSuperlayer];
+    }];
+    for (OverlayWindow *w in _windows) {
+        CALayer *host = w.contentView.layer;
+        CGSize size = host.bounds.size;
+        CGFloat fill = MAX(size.width / iw, size.height / ih);   // 1x: covers the screen
+        CALayer *l = [CALayer layer];
+        l.contents = _scareImage;
+        l.bounds = CGRectMake(0, 0, iw * fill, ih * fill);
+        l.position = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
+        l.zPosition = 1000;   // above the banner
+        l.opacity = 0;        // what it returns to when the animation ends
+        [host addSublayer:l];
+        [l addAnimation:both forKey:@"jumpscare"];
+        [layers addObject:l];
+    }
+    [CATransaction commit];
 }
 
 #pragma mark idle / wake
@@ -1208,7 +1443,10 @@ static NSString *KeyLabel(NSEvent *e) {
 - (void)noteActivity {
     if (_quitting) return;
     _lastActivity = NSDate.timeIntervalSinceReferenceDate;
-    if (!_awake) [self setAwake:YES];
+    if (_awake) return;
+    [self setAwake:YES];
+    // Here rather than at launch, where it would only ever scare the owner.
+    if (self.scareOnLocked) [self jumpscare:@"banner"];
 }
 
 - (void)noteMouseMoved {
@@ -1442,6 +1680,82 @@ static NSURL *SettingsURL(void) {
     return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"settings.plist"]];
 }
 
+// The jumpscare PNG picked in the settings window, copied next to the settings.
+static NSString *SavedJumpscarePath(void) {
+    return [SettingsURL().URLByDeletingLastPathComponent.path
+               stringByAppendingPathComponent:@"jumpscare.png"];
+}
+
+// The saved image if there is one, else a default in the checkout (the binary is
+// in <repo>/.build). The defaults are not in the repo, so a fresh clone has none.
+static NSString *ImagePath(NSString *saved, NSString *fallback) {
+    if ([NSFileManager.defaultManager fileExistsAtPath:saved]) return saved;
+    NSString *repo = NSBundle.mainBundle.executablePath
+                         .stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    return [repo stringByAppendingPathComponent:fallback];
+}
+
+static NSString *JumpscarePath(void) {
+    return ImagePath(SavedJumpscarePath(), @"pennywise.png");
+}
+
+// The wallpaper picked in the settings window. No extension, since it can be any
+// image format; the decoder goes by content.
+static NSString *SavedWallpaperPath(void) {
+    return [SettingsURL().URLByDeletingLastPathComponent.path
+               stringByAppendingPathComponent:@"wallpaper"];
+}
+
+static NSString *WallpaperPath(void) {
+    return ImagePath(SavedWallpaperPath(), @"tdtes.jpeg");
+}
+
+// The "thumbnail" call decodes immediately, honours a photo's rotation and caps
+// enormous images (at just over a 6K display); it never scales a smaller one up.
+static CGImageRef CreateDecodedImage(NSData *data) {
+    if (!data) return NULL;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!src) return NULL;
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)@{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @6144,
+    });
+    CFRelease(src);
+    return image;
+}
+
+// Decodes the PNG and trims its transparent margins, so "covers the screen" is
+// measured on the visible picture rather than on empty padding around it. A
+// pixel counts as visible from half opacity up, which ignores soft halos.
+// Returns NULL if it isn't an image or there is nothing visible in it.
+static CGImageRef CreateJumpscareImage(NSData *png) {
+    CGImageRef full = CreateDecodedImage(png);
+    if (!full) return NULL;
+
+    size_t w = CGImageGetWidth(full), h = CGImageGetHeight(full);
+    NSMutableData *alpha = [NSMutableData dataWithLength:w * h];
+    CGContextRef ctx = CGBitmapContextCreate(alpha.mutableBytes, w, h, 8, w, NULL,
+                                             (CGBitmapInfo)kCGImageAlphaOnly);
+    if (!ctx) { CGImageRelease(full); return NULL; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), full);
+    CGContextRelease(ctx);
+
+    const uint8_t *a = alpha.bytes;   // top row first, like CGImage cropping
+    size_t x0 = w, y0 = h, x1 = 0, y1 = 0;
+    for (size_t y = 0; y < h; y++)
+        for (size_t x = 0; x < w; x++)
+            if (a[y * w + x] >= 128) {
+                x0 = MIN(x0, x); x1 = MAX(x1, x + 1);
+                y0 = MIN(y0, y); y1 = MAX(y1, y + 1);
+            }
+    CGImageRef out = x1 > x0
+        ? CGImageCreateWithImageInRect(full, CGRectMake(x0, y0, x1 - x0, y1 - y0))
+        : NULL;
+    CGImageRelease(full);
+    return out;
+}
+
 static void LoadSettings(AppDelegate *d) {
     NSDictionary *s = [NSDictionary dictionaryWithContentsOfURL:SettingsURL() error:NULL];
     if (![s isKindOfClass:NSDictionary.class]) return;
@@ -1455,6 +1769,13 @@ static void LoadSettings(AppDelegate *d) {
     if ((v = s[@"muting"]))    d.muting    = [v boolValue];
     if ((v = s[@"grabFocus"])) d.grabFocus = [v boolValue];
     if ((v = s[@"logging"]))   d.logging   = [v boolValue];
+    if ((v = s[@"scareOnThreat"])) d.scareOnThreat = [v boolValue];
+    if ((v = s[@"wallpaper"]))     d.wallpaper     = [v boolValue];
+    if ((v = s[@"wallpaperMode"])) {
+        // Anything unrecognised keeps the default, so one radio is always on.
+        if ([@[@"fill", @"fit", @"stretch"] containsObject:v]) d.wallpaperMode = v;
+    }
+    if ((v = s[@"scareOnLocked"])) d.scareOnLocked = [v boolValue];
     if ((v = s[@"escapeKey"])) d.escapeKey = [[v description] length] ? [v description] : nil;
 }
 
@@ -1470,6 +1791,10 @@ static void SaveSettings(AppDelegate *d) {
         @"grabFocus": @(d.grabFocus),
         @"logging":   @(d.logging),
         @"escapeKey": d.escapeKey ?: @"",
+        @"scareOnThreat": @(d.scareOnThreat),
+        @"scareOnLocked": @(d.scareOnLocked),
+        @"wallpaper":     @(d.wallpaper),
+        @"wallpaperMode": d.wallpaperMode ?: @"stretch",
     };
     NSURL *url = SettingsURL();
     [[NSFileManager defaultManager] createDirectoryAtURL:url.URLByDeletingLastPathComponent
@@ -1544,6 +1869,8 @@ int main(int argc, const char *argv[]) {
         delegate.logging = YES;
         delegate.strict = YES;
         delegate.muting = YES;
+        delegate.scareOnThreat = YES;
+        delegate.wallpaperMode = @"stretch";
 
         // Saved GUI settings sit between the code defaults and the CLI: whatever
         // the --configure window last wrote becomes the baseline, and any flag
